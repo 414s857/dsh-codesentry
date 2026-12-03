@@ -231,8 +231,16 @@ async function handleTasks(req, res, url, segments, context) {
   }
   if (method === 'POST' && action === 'resume') {
     const paused = runner.pausedRun(id)
-    if (!paused) throw httpError(400, '暂停的审计会话已失效，请点击「运行」重新开始')
-    const run = runner.resume(paused.runId)
+    let run
+    if (paused) {
+      run = await runner.resume(paused.runId)
+    } else {
+      // No in-memory entry (plugin/DSH restarted): fall back to the durable
+      // paused record and re-attach to the persisted conversation.
+      const record = runner.pausedRunRecord(id)
+      if (!record) throw httpError(400, '没有可继续的暂停运行，请点击「运行」重新开始')
+      run = await runner.resumeOrphan(record.id)
+    }
     sendJson(res, 200, { run })
     return
   }
@@ -648,7 +656,7 @@ async function handleRuns(req, res, segments, context) {
     return
   }
   if (method === 'POST' && action === 'resume') {
-    const run = runner.resume(id)
+    const run = await runner.resume(id)
     sendJson(res, 200, { run })
     return
   }

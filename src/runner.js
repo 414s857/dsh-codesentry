@@ -238,6 +238,8 @@ export class AuditRunner {
     this.active = new Map()
     /** Paused runs keep their live session so they can continue from the interruption point. */
     this.paused = new Map()
+    /** Runs whose async resume is in flight (guards against a double-click). */
+    this.resuming = new Set()
     /** Finished sessions kept alive so their conversation remains in the client sidebar. */
     this.retained = []
     this.maxRetained = Number(config.maxRetainedSessions) || 50
@@ -246,22 +248,23 @@ export class AuditRunner {
     this.readOnlyGuardDisposer = undefined
     /** sessionId -> runId */
     this.sessionRuns = new Map()
-    // Paused runs only live in memory. Records left over from a previous
-    // process can never be resumed, so close them instead of showing a stuck
-    // "已暂停" state.
-    for (const run of store.pausedRuns()) {
-      store.updateRun(run.id, {
-        status: 'cancelled',
-        finished_at: nowIso(),
-        error: '插件重启，暂停的会话已失效，请重新运行任务',
-      })
+    // Paused runs left by a previous process stay resumable: the DSH host
+    // persists the conversation, so the runner can re-attach to it later via
+    // `resumeOrphan()` (agents.resume on the durable session_id) when the user
+    // clicks「继续」. We therefore leave 'paused' records untouched here.
+    //
+    // A run that was 'running' when the process died has no live handle either.
+    // Downgrade it to 'paused' (instead of leaving it stuck on "运行中" forever)
+    // so the same「继续」button can pick it up.
+    for (const run of store.activeRuns()) {
+      store.updateRun(run.id, { status: 'paused', error: null, finished_at: null })
       this.closeShardRecords(run.id, {
         runningStatus: 'cancelled',
         pendingStatus: 'cancelled',
-        note: '插件重启，暂停的会话已失效，请重新运行任务',
+        note: 'DSH 重启导致运行中断，可点击「继续」尝试恢复',
       })
       const task = store.getTask(run.task_id)
-      if (task && task.status === 'paused') store.updateTask(task.id, { status: 'cancelled' })
+      if (task && task.status === 'running') store.updateTask(task.id, { status: 'paused' })
     }
   }
 
@@ -388,7 +391,9 @@ export class AuditRunner {
       if (id && this.sessionRuns.has(id)) {
         const runId = this.sessionRuns.get(id)
         const run = this.store.getRun(runId)
-        if (run && run.status === 'running') return true
+        // Paused runs stay contained too: the old conversation can be continued
+        // by hand in DSH while paused, and it must remain read-only.
+        if (run && (run.status === 'running' || run.status === 'paused')) return true
       }
       let parentId
       try {
@@ -409,7 +414,7 @@ export class AuditRunner {
         // Cannot resolve further; fall back to whether the parent id is an audit root.
         if (this.sessionRuns.has(parentId)) {
           const run = this.store.getRun(this.sessionRuns.get(parentId))
-          return !!run && run.status === 'running'
+          return !!run && (run.status === 'running' || run.status === 'paused')
         }
         return false
       }
@@ -433,6 +438,18 @@ export class AuditRunner {
       if (entry.taskId === taskId) return { runId, entry }
     }
     return null
+  }
+
+  /**
+   * The latest paused run of a task recorded in the store that no longer has a
+   * live in-memory entry (e.g. after a DSH/plugin restart). It can still be
+   * continued by re-attaching to its durable session — see {@link resumeOrphan}.
+   */
+  pausedRunRecord(taskId) {
+    const candidates = this.store.pausedRuns().filter(run => run.task_id === taskId)
+    if (candidates.length === 0) return null
+    candidates.sort((a, b) => String(b.started_at ?? '').localeCompare(String(a.started_at ?? '')))
+    return candidates[0]
   }
 
   limit() {
@@ -1489,11 +1506,30 @@ export class AuditRunner {
   }
 
   /** Continue a paused run from where it stopped, reusing the same session. */
-  resume(runId) {
+  async resume(runId) {
+    if (this.resuming.has(runId)) throw new Error('该运行正在恢复，请稍候')
     const entry = this.paused.get(runId)
-    if (!entry) throw new Error('该运行不在暂停状态')
+    if (!entry) {
+      // No live entry (plugin restarted, run left paused in the store): try to
+      // re-attach to the durable conversation instead of failing.
+      return this.resumeOrphan(runId)
+    }
     if (this.active.size >= this.limit()) throw new Error('已达到最大并发审计数，请稍后再试')
-    this.paused.delete(runId)
+    this.resuming.add(runId)
+    try {
+      this.paused.delete(runId)
+      this.continueRun(runId, entry)
+    } finally {
+      this.resuming.delete(runId)
+    }
+    return this.store.getRun(runId)
+  }
+
+  /**
+   * Activate a revived entry and nudge the agent to keep auditing. Shared by
+   * the in-memory resume path and the orphan (post-restart) resume path.
+   */
+  continueRun(runId, entry) {
     this.sessionRuns.set(entry.sessionId, runId)
     this.active.set(runId, entry)
     entry.pauseRequested = false
@@ -1534,6 +1570,137 @@ export class AuditRunner {
       throw error
     }
     this.watchIdle(runId)
+  }
+
+  /**
+   * Continue a paused run whose in-memory entry is gone — the typical case
+   * after the plugin or DSH was restarted while a run was paused. The DSH host
+   * persists the conversation, so we re-attach to it via `agents.resume` on the
+   * stored session_id, rebuild the runner entry from the durable record, and
+   * then proceed exactly like a normal resume. If the session can no longer be
+   * resumed, the record is closed with an actionable message.
+   */
+  async resumeOrphan(runId) {
+    if (this.resuming.has(runId)) throw new Error('该运行正在恢复，请稍候')
+    const run = this.store.getRun(runId)
+    if (!run) throw new Error('运行记录不存在')
+    if (this.active.has(runId) || this.paused.has(runId)) return this.resume(runId)
+    if (run.status !== 'paused' && run.status !== 'running') throw new Error('该运行已结束，无法继续')
+    this.resuming.add(runId)
+    try {
+      return await this._resumeOrphanInner(runId, run)
+    } finally {
+      this.resuming.delete(runId)
+    }
+  }
+
+  async _resumeOrphanInner(runId, run) {
+    const task = this.store.getTask(run.task_id)
+    if (!task) throw new Error('审计任务不存在')
+    if (this.active.size >= this.limit()) throw new Error('已达到最大并发审计数，请稍后再试')
+    const sessionId = run.session_id
+    if (!sessionId) throw new Error('该运行缺少会话标识，无法恢复，请重新运行任务')
+    // Legacy sharded runs cannot be re-attached cleanly as a single session.
+    if (this.store.listShards(runId).length > 0) {
+      this.closeShardRecords(runId, { runningStatus: 'cancelled', pendingStatus: 'cancelled', note: '历史切片运行无法自动恢复，请重新运行任务' })
+      throw new Error('该运行包含历史切片记录，无法自动恢复，请重新运行任务')
+    }
+    const agents = this.ctx.get('agents') ?? this.ctx.agents
+    if (!agents || typeof agents.resume !== 'function') {
+      throw new Error('当前 DSH 版本不支持恢复历史会话，请重新运行任务')
+    }
+    const llm = await import('@deepseek-ai/dsh-llm')
+    const createUserMessage = llm.createUserMessage
+    if (typeof createUserMessage !== 'function') throw new Error('当前 DSH 版本缺少 createUserMessage')
+    const presets = this.ctx.get?.('agentPresets')
+    const selection = this.resolveSelection(task)
+    if (!selection.provider || !selection.model) {
+      throw new Error('未选择模型：请在 DSH 设置中配置默认模型，或编辑任务选择模型后重试')
+    }
+    const agentOptions = {
+      provider: selection.provider,
+      model: selection.model,
+    }
+    if (selection.reasoningEffort) agentOptions.reasoningEffort = selection.reasoningEffort
+    this.installReadOnlyGuard()
+    let handle
+    try {
+      handle = await agents.resume({
+        resumeSessionId: sessionId,
+        agentOptions,
+        setup: async agentCtx => {
+          if (presets) await presets.mount(agentCtx)
+          this.applyReadOnlyEnforcement(agentCtx)
+        },
+      })
+    } catch (error) {
+      const note = `恢复历史会话失败（${String(error?.message ?? error)}），请重新运行任务`
+      this.closeShardRecords(runId, { runningStatus: 'cancelled', pendingStatus: 'cancelled', note })
+      this.store.updateRun(runId, {
+        status: 'cancelled',
+        finished_at: nowIso(),
+        error: note,
+        progress: { ...(run.progress ?? {}), stage: '已取消', note: clip(note, 300), updatedAt: nowIso() },
+      })
+      if (task.status === 'paused') this.store.updateTask(task.id, { status: 'cancelled', next_run_at: null })
+      throw new Error(note)
+    }
+    const auditMode = task.audit_mode === 'skill' ? 'skill' : 'prompts'
+    const unitNames = auditMode === 'skill'
+      ? (task.skill_id ? [this.store.getSkill(task.skill_id)?.name].filter(Boolean) : [])
+      : task.prompt_ids.map(id => this.store.getPrompt(id)).filter(prompt => prompt && prompt.enabled).map(prompt => prompt.name)
+    const baseProgress = run.progress ?? {}
+    const entry = {
+      handle,
+      taskId: run.task_id,
+      sessionId,
+      kind: 'single',
+      assistantText: '',
+      summary: run.summary ?? '',
+      cancelRequested: false,
+      pauseRequested: false,
+      retryTimer: null,
+      progressTimer: null,
+      settleTimer: null,
+      heartbeatTimer: null,
+      epoch: 0,
+      idleArms: 0,
+      eventAt: 0,
+      followupAt: Date.now(),
+      startedAt: Date.now(),
+      retries: 0,
+      createUserMessage,
+      error: null,
+      promptNames: unitNames,
+      donePrompts: [],
+      readFiles: new Set(),
+      auditMode,
+      progress: {
+        percent: Number.isFinite(baseProgress.percent) ? baseProgress.percent : 5,
+        stage: '继续审计',
+        note: '已从暂停点继续，等待 Agent 恢复工作',
+        prompt: baseProgress.prompt ?? '',
+        done: baseProgress.done ?? 0,
+        total: baseProgress.total ?? (auditMode === 'skill' ? 1 : Math.max(unitNames.length, 1)),
+        steps: baseProgress.steps ?? 0,
+        toolCalls: baseProgress.toolCalls ?? 0,
+        findings: this.store.countFindingsForRun(runId),
+        readFiles: baseProgress.readFiles ?? 0,
+        tokensIn: baseProgress.tokensIn ?? 0,
+        tokensOut: baseProgress.tokensOut ?? 0,
+        estCostUsd: baseProgress.estCostUsd ?? 0,
+        updatedAt: nowIso(),
+        heartbeatAt: nowIso(),
+        lastEventAt: null,
+        idleSeconds: 0,
+        stalled: false,
+      },
+    }
+    // Re-group the revived session into its workspace (best-effort).
+    const workspaceId = await this.ensureWorkspace(task.repo_path)
+    if (workspaceId) await this.attachSessionToWorkspace(workspaceId, sessionId)
+    this.paused.delete(runId)
+    this.continueRun(runId, entry)
     return this.store.getRun(runId)
   }
 
@@ -1565,6 +1732,28 @@ export class AuditRunner {
         note: '暂停后重新运行，已替换为新的审计会话',
       })
     }
+    // Also retire paused records left in the store from a previous process (no
+    // live entry), so a fresh start does not leave a stale "已暂停" run behind.
+    for (const record of this.store.pausedRuns()) {
+      if (record.task_id !== taskId) continue
+      this.sessionRuns.delete(record.session_id)
+      this.store.updateRun(record.id, {
+        status: 'cancelled',
+        finished_at: nowIso(),
+        error: '暂停后重新运行，已替换为新的审计会话',
+        progress: {
+          ...(record.progress ?? {}),
+          stage: '已取消',
+          note: '暂停后重新运行，已替换为新的审计会话',
+          updatedAt: nowIso(),
+        },
+      })
+      this.closeShardRecords(record.id, {
+        runningStatus: 'cancelled',
+        pendingStatus: 'cancelled',
+        note: '暂停后重新运行，已替换为新的审计会话',
+      })
+    }
   }
 
   /** Cancel an active run. */
@@ -1586,7 +1775,27 @@ export class AuditRunner {
       return
     }
     const entry = this.active.get(runId)
-    if (!entry) throw new Error('该运行已结束')
+    if (!entry) {
+      // Orphan record (paused after a restart, no live handle): close it in the
+      // store so the user can clear it from the UI.
+      const record = this.store.getRun(runId)
+      if (record && (record.status === 'paused' || record.status === 'running')) {
+        this.sessionRuns.delete(record.session_id)
+        this.closeShardRecords(runId, { runningStatus: 'cancelled', pendingStatus: 'cancelled', note: '运行已取消' })
+        this.store.updateRun(runId, {
+          status: 'cancelled',
+          finished_at: nowIso(),
+          error: '运行已取消',
+          progress: { ...(record.progress ?? {}), stage: '已取消', note: '运行已取消', updatedAt: nowIso() },
+        })
+        const task = this.store.getTask(record.task_id)
+        if (task && (task.status === 'paused' || task.status === 'running')) {
+          this.store.updateTask(task.id, { status: 'cancelled', next_run_at: null })
+        }
+        return
+      }
+      throw new Error('该运行已结束')
+    }
     entry.cancelRequested = true
     entry.pauseRequested = false
     entry.progress.stage = '正在取消'
@@ -1615,23 +1824,34 @@ export class AuditRunner {
 
   /** Record one session event into the run's trajectory JSONL. */
   onSessionEvent(session, event) {
-    const runId = this.sessionRuns.get(session.id)
+    let runId = this.sessionRuns.get(session.id)
+    if (!runId) {
+      // Adopt a session whose run mapping was lost across a restart, so
+      // trajectory + submit tools keep working for the old conversation.
+      const linked = this.store.getRunBySession(session.id)
+      if (linked && (linked.status === 'running' || linked.status === 'paused')) {
+        runId = linked.id
+        this.sessionRuns.set(session.id, runId)
+      }
+    }
     if (!runId) return
     const entry = this.active.get(runId)
-    if (!entry) return
     // Token accounting must not depend on the trajectory early-return below:
-    // runs without a trajectory file still need usage totals and budget checks.
-    accumulateUsage(entry, event)
+    // runs without an entry (orphan sessions continued by hand) still record
+    // the trajectory, but only live entries accumulate usage/progress.
+    if (entry) accumulateUsage(entry, event)
     const run = this.store.getRun(runId)
-    if (!run?.trajectory_path) return
-    try {
-      appendFileSync(
-        run.trajectory_path,
-        `${JSON.stringify({ sessionId: session.id, seq: event.seq, time: event.time, type: event.type, data: event.data })}\n`,
-      )
-    } catch {
-      // ignore
+    if (run?.trajectory_path) {
+      try {
+        appendFileSync(
+          run.trajectory_path,
+          `${JSON.stringify({ sessionId: session.id, seq: event.seq, time: event.time, type: event.type, data: event.data })}\n`,
+        )
+      } catch {
+        // ignore
+      }
     }
+    if (!entry) return
     if (event.type === 'assistant/message') {
       entry.eventAt = Date.now()
       entry.idleArms = 0
@@ -1691,7 +1911,7 @@ export class AuditRunner {
 
   /** Mark progress as changed and flush it to SQLite at most once per second. */
   touchProgress(runId) {
-    const entry = this.active.get(runId)
+    const entry = this.active.get(runId) ?? this.paused.get(runId)
     if (!entry) return
     entry.progress.updatedAt = nowIso()
     if (entry.progressTimer) return
@@ -1723,7 +1943,7 @@ export class AuditRunner {
   }
 
   persistProgress(runId) {
-    const entry = this.active.get(runId)
+    const entry = this.active.get(runId) ?? this.paused.get(runId)
     if (!entry) return
     try {
       this.store.updateRun(runId, { progress: { ...entry.progress } })
@@ -1775,7 +1995,7 @@ export class AuditRunner {
 
   /** Store progress reported by the audit agent during a run. */
   reportProgress(context, input) {
-    const entry = this.active.get(context.runId)
+    const entry = this.active.get(context.runId) ?? this.paused.get(context.runId)
     if (!entry) throw new Error('当前没有正在运行的审计')
     const progress = entry.progress
     const rawName = String(input.prompt_name ?? '').trim()
@@ -1874,9 +2094,18 @@ export class AuditRunner {
       session = parentSession
       depth += 1
     }
+    if (!runId) {
+      // The in-memory map can be missing after a restart, while the durable
+      // run record still points at this session. Resolve it so the old
+      // conversation can keep submitting findings instead of erroring.
+      const linked = this.store.getRunBySession(sessionId)
+      if (linked) runId = linked.id
+    }
     if (!runId) return undefined
     const run = this.store.getRun(runId)
-    if (!run || run.status !== 'running') return undefined
+    // Accept paused runs too: a paused audit conversation can still be
+    // continued by hand in DSH and must be able to report findings.
+    if (!run || (run.status !== 'running' && run.status !== 'paused')) return undefined
     const entry = this.active.get(runId)
     return {
       runId,
@@ -1902,7 +2131,7 @@ export class AuditRunner {
     // is delivered back to the agent as a tool failure so it can re-report
     // with real evidence. Shard entries additionally pin findings to their
     // own file list; single/aggregate runs may reference any repo file.
-    const entry = this.active.get(context.runId)
+    const entry = this.active.get(context.runId) ?? this.paused.get(context.runId)
     const allowedFiles = entry?.kind === 'shard'
       ? new Set((entry.plan?.shards?.[entry.shardIndex]?.files ?? [])
         .map(file => String(file).replaceAll('\\', '/')))
@@ -2025,7 +2254,7 @@ export class AuditRunner {
     const text = String(content ?? '').trim()
     if (!text) throw new Error('Skill 报告内容不能为空')
     this.store.updateRun(context.runId, { skill_report: clip(text, 200000) })
-    const entry = this.active.get(context.runId)
+    const entry = this.active.get(context.runId) ?? this.paused.get(context.runId)
     if (entry) {
       entry.progress.stage = '报告'
       entry.progress.percent = Math.max(entry.progress.percent ?? 0, 98)
@@ -2036,7 +2265,7 @@ export class AuditRunner {
 
   /** Store the agent's run summary. */
   submitSummary(context, summary) {
-    const entry = this.active.get(context.runId)
+    const entry = this.active.get(context.runId) ?? this.paused.get(context.runId)
     if (entry) {
       // A subagent (non-root session) must not hijack the run's canonical
       // summary or push progress to the finish gate; only the audit root /
@@ -2062,7 +2291,7 @@ export class AuditRunner {
    * submission so the model can re-send a corrected batch.
    */
   submitReviewVerdict(context, input) {
-    const entry = this.active.get(context?.runId)
+    const entry = this.active.get(context?.runId) ?? this.paused.get(context?.runId)
     if (!entry || entry.kind !== 'review') {
       throw new Error('只有复核会话可以提交复核结论')
     }
@@ -2126,10 +2355,12 @@ export class AuditRunner {
     const progress = {
       ...entry.progress,
       // A sharded run counts finished slices, a review run counts reviewed
-      // findings; otherwise finished vulnerability types.
+      // findings; otherwise finished vulnerability types. Fall back to the
+      // persisted count when donePrompts is empty after an orphan resume (the
+      // pre-pause names are no longer in memory), so completion never regresses.
       done: entry.kind === 'shard' || entry.kind === 'aggregate' || entry.kind === 'review'
         ? entry.progress.done ?? 0
-        : entry.donePrompts.length,
+        : Math.max(entry.donePrompts.length, entry.progress.done ?? 0),
       findings: findingsCount,
       percent: status === 'completed' ? 100 : entry.progress.percent ?? 0,
       stage: status === 'paused'
@@ -2327,6 +2558,9 @@ export class AuditRunner {
 
   /** Dispose every live agent; called on plugin unload. */
   dispose() {
+    // Runs that were in flight are paused (not cancelled) so they can be
+    // continued after a reload/restart via resumeOrphan() — the DSH host keeps
+    // the conversation persisted even though our handle is gone.
     for (const [runId, entry] of this.active) {
       this.clearRunTimers(entry)
       try {
@@ -2340,15 +2574,23 @@ export class AuditRunner {
         // ignore
       }
       this.store.updateRun(runId, {
-        status: 'cancelled',
-        finished_at: nowIso(),
-        error: '插件已卸载，审计运行已终止',
+        status: 'paused',
+        finished_at: null,
+        error: null,
+        progress: {
+          ...entry.progress,
+          stage: '已暂停',
+          note: '插件已卸载或 DSH 重启，可点击「继续」恢复审计',
+          updatedAt: nowIso(),
+        },
       })
       this.closeShardRecords(runId, {
         runningStatus: 'cancelled',
         pendingStatus: 'cancelled',
-        note: '插件已卸载，审计运行已终止',
+        note: '插件已卸载或 DSH 重启，运行已中断',
       })
+      const task = this.store.getTask(entry.taskId)
+      if (task && task.status === 'running') this.store.updateTask(task.id, { status: 'paused' })
     }
     this.active.clear()
     for (const [runId, entry] of this.paused) {
@@ -2358,15 +2600,17 @@ export class AuditRunner {
       } catch {
         // ignore
       }
+      // Keep the record 'paused' — it stays resumable after the restart.
       this.store.updateRun(runId, {
-        status: 'cancelled',
-        finished_at: nowIso(),
-        error: '插件已卸载，暂停的审计已终止',
-      })
-      this.closeShardRecords(runId, {
-        runningStatus: 'cancelled',
-        pendingStatus: 'cancelled',
-        note: '插件已卸载，暂停的审计已终止',
+        status: 'paused',
+        finished_at: null,
+        error: null,
+        progress: {
+          ...entry.progress,
+          stage: '已暂停',
+          note: '插件已卸载或 DSH 重启，可点击「继续」恢复审计',
+          updatedAt: nowIso(),
+        },
       })
     }
     this.paused.clear()

@@ -97,3 +97,31 @@ test('updateFinding returns undefined for an unknown id', () => {
     cleanup()
   }
 })
+
+test('getRunBySession resolves the durable session→run link', () => {
+  const { store, cleanup } = freshStore()
+  try {
+    const task = store.createTask({ name: 't', repo_path: process.cwd(), prompt_ids: [] })
+    const run = store.createRun(task.id, 'manual')
+    store.updateRun(run.id, { session_id: 'sess-abc' })
+    assert.equal(store.getRunBySession('sess-abc').id, run.id)
+    // Unknown / empty sessions resolve to undefined rather than throwing.
+    assert.equal(store.getRunBySession('sess-missing'), undefined)
+    assert.equal(store.getRunBySession(''), undefined)
+    assert.equal(store.getRunBySession(undefined), undefined)
+  } finally {
+    cleanup()
+  }
+})
+
+test('paused runs survive a reopen (resumable across restarts)', () => {
+  const { store, cleanup } = freshStore()
+  try {
+    const task = store.createTask({ name: 't', repo_path: process.cwd(), prompt_ids: [] })
+    const run = store.createRun(task.id, 'manual')
+    store.updateRun(run.id, { session_id: 'sess-x', status: 'paused' })
+    assert.deepEqual(store.pausedRuns().map(r => r.id), [run.id])
+  } finally {
+    cleanup()
+  }
+})

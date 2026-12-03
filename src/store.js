@@ -503,6 +503,15 @@ export class AuditStore {
       .map(row => this.mapRun(row))
   }
 
+  /** The most recent run that used `sessionId` (durable session → run link). */
+  getRunBySession(sessionId) {
+    if (!sessionId) return undefined
+    const row = this.db
+      .prepare('SELECT * FROM runs WHERE session_id = ? ORDER BY started_at DESC LIMIT 1')
+      .get(sessionId)
+    return row ? this.mapRun(row) : undefined
+  }
+
   pausedRuns() {
     return this.db
       .prepare("SELECT * FROM runs WHERE status = 'paused' ORDER BY started_at")

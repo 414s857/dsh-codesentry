@@ -9,15 +9,21 @@ const LABELS = {
   runStatus: { running: '运行中', paused: '已暂停', completed: '已完成', failed: '失败', cancelled: '已取消' },
 }
 
+const FINDINGS_PAGE_SIZE = 20
+
 const state = {
   data: null,
   tab: (new URLSearchParams(location.search).get('tab')) || 'tasks',
   filters: { task: '', status: '', severity: '', q: '' },
+  findingsPage: 1,
   modalOpen: false,
   lastRender: 0,
   models: null,
   interactingUntil: 0,
   renderPending: false,
+  rafPending: false,
+  pendingForce: false,
+  paintedTab: null,
 }
 
 const panel = () => document.getElementById('panel')
@@ -227,6 +233,42 @@ function closeModal() {
   document.getElementById('overlay').classList.add('hidden')
   document.getElementById('modal').innerHTML = ''
   state.modalOpen = false
+}
+
+// Non-blocking replacement for window.confirm(): native confirm freezes the
+// whole page (and every animation on it) until dismissed, which reads as a
+// freeze. This resolves a promise and never blocks the main thread.
+function confirmDialog(message, { okText = '确定', cancelText = '取消', danger = true } = {}) {
+  return new Promise(resolve => {
+    let settled = false
+    const finish = value => {
+      if (settled) return
+      settled = true
+      closeModal()
+      resolve(value)
+    }
+    openModal('请确认', `<p class="confirm-text">${esc(message)}</p>`, `
+      <span class="btn-group">
+        <button class="btn ghost" type="button" data-confirm-cancel>${esc(cancelText)}</button>
+        <button class="btn ${danger ? 'danger' : 'primary'}" type="button" data-confirm-ok>${esc(okText)}</button>
+      </span>`, modal => {
+      modal.querySelector('[data-confirm-ok]').addEventListener('click', () => finish(true))
+      modal.querySelector('[data-confirm-cancel]').addEventListener('click', () => finish(false))
+      modal.querySelector('[data-close]')?.addEventListener('click', () => finish(false))
+      // Escape / overlay clicks route through closeModal; capture that too.
+      modal.querySelector('[data-confirm-ok]').focus()
+    })
+    // If the dialog is closed by other means (Escape / overlay), treat as cancel.
+    const overlay = document.getElementById('overlay')
+    const observer = new MutationObserver(() => {
+      if (overlay.classList.contains('hidden') && !settled) {
+        settled = true
+        observer.disconnect()
+        resolve(false)
+      }
+    })
+    observer.observe(overlay, { attributes: true, attributeFilter: ['class'] })
+  })
 }
 
 // Directory browser as a nested dialog so the task form stays visible behind it.
@@ -493,7 +535,22 @@ function renderCounts() {
   document.getElementById('count-runs').textContent = state.data.runs.length
 }
 
-function renderPanel({ force = false } = {}) {
+// Coalesce every render request within one animation frame into a single
+// rebuild, so a burst of state changes (poll + click + ticker) never paints
+// the panel more than once per frame — the main source of stutter.
+function scheduleRender(options = {}) {
+  if (options.force) state.pendingForce = true
+  if (state.rafPending) return
+  state.rafPending = true
+  requestAnimationFrame(() => {
+    state.rafPending = false
+    const force = state.pendingForce
+    state.pendingForce = false
+    paintPanel({ force })
+  })
+}
+
+function paintPanel({ force = false } = {}) {
   if (!state.data) return
   // While the user is pressing/holding inside the panel (dragging a scrollbar,
   // selecting text, mid-click) defer the rebuild: replacing innerHTML under the
@@ -517,10 +574,38 @@ function renderPanel({ force = false } = {}) {
   // Ns 前" counter is excluded from the comparison — the 1s ticker updates it
   // in place without a rebuild.
   const normalize = text => text.replace(/data-since="\d+"/g, 'data-since=""')
-  const html = `<div class="panel">${render()}</div>`
+  // Row-in animation only when the tab actually changes (or the panel was
+  // empty): re-animating every row on an in-place data refresh looks flickery.
+  const structural = state.tab !== state.paintedTab || !panel().innerHTML
+  const html = `<div class="panel${structural ? ' entering' : ''}">${render()}</div>`
   if (panel().innerHTML && normalize(panel().innerHTML) === normalize(html)) return
+  // Keep the panel's scroll offset across a rebuild so the table never jumps
+  // back to the top when data refreshes underneath the user.
+  const scroll = capturePanelScroll()
   panel().innerHTML = html
+  state.paintedTab = state.tab
   bindPanelExtras()
+  restorePanelScroll(scroll)
+}
+
+// Backwards-compatible direct render (used where an immediate, non-coalesced
+// paint is genuinely wanted, e.g. first load). Coalescing happens in
+// scheduleRender for interactive paths.
+function renderPanel({ force = false } = {}) {
+  paintPanel({ force })
+}
+
+function capturePanelScroll() {
+  const wrap = panel().querySelector('.table-wrap')
+  return wrap ? { left: wrap.scrollLeft, top: wrap.scrollTop } : null
+}
+
+function restorePanelScroll(snapshot) {
+  if (!snapshot) return
+  const wrap = panel().querySelector('.table-wrap')
+  if (!wrap) return
+  wrap.scrollLeft = snapshot.left
+  wrap.scrollTop = snapshot.top
 }
 
 function renderTasks() {
@@ -572,6 +657,30 @@ function renderTasks() {
       : `<div class="table-wrap"><table><thead><tr><th>任务</th><th>审计范围</th><th>调度</th><th>状态</th><th>进度</th><th>漏洞</th><th>最近运行</th><th>操作</th></tr></thead><tbody>${rows}</tbody></table></div>`}`
 }
 
+/** 漏洞列表分页条：上一页/下一页 + 数字页码（带省略号），每页 20 条。 */
+function findingsPaginationHtml(totalItems, totalPages, currentPage) {
+  const pageButton = (page, label, cls = '', disabled = false) =>
+    `<button class="btn small page-btn ${cls}" data-page="${page}" ${disabled || page === currentPage ? 'disabled' : ''}>${label}</button>`
+  // 页码窗口：当前页前后各 1 页，首尾页常驻，间隔用省略号占位。
+  const pages = new Set([1, totalPages, currentPage - 1, currentPage, currentPage + 1])
+  const numbers = [...pages].filter(page => page >= 1 && page <= totalPages).sort((a, b) => a - b)
+  let numberHtml = ''
+  let previous = 0
+  for (const page of numbers) {
+    if (page - previous > 1) numberHtml += '<span class="page-ellipsis">…</span>'
+    numberHtml += pageButton(page, String(page), page === currentPage ? 'current' : '')
+    previous = page
+  }
+  return `<div class="pagination">
+    <span class="path">共 ${totalItems} 条 · 第 ${currentPage}/${totalPages} 页</span>
+    <div class="page-btns">
+      ${pageButton(currentPage - 1, '上一页', '', currentPage <= 1)}
+      ${numberHtml}
+      ${pageButton(currentPage + 1, '下一页', '', currentPage >= totalPages)}
+    </div>
+  </div>`
+}
+
 function renderFindings() {
   const filters = state.filters
   const tasks = state.data.tasks
@@ -586,7 +695,15 @@ function renderFindings() {
     )
   }
 
-  const rows = findings.map(finding => `<tr>
+  // 分页：过滤结果变化（筛选、搜索、数据刷新）时把页码拉回有效范围，
+  // 避免"停在旧页码看到空列表"。
+  const totalPages = Math.max(1, Math.ceil(findings.length / FINDINGS_PAGE_SIZE))
+  if (!Number.isInteger(state.findingsPage) || state.findingsPage < 1) state.findingsPage = 1
+  if (state.findingsPage > totalPages) state.findingsPage = totalPages
+  const pageStart = (state.findingsPage - 1) * FINDINGS_PAGE_SIZE
+  const pageFindings = findings.slice(pageStart, pageStart + FINDINGS_PAGE_SIZE)
+
+  const rows = pageFindings.map(finding => `<tr>
     <td>${badge(finding.severity, LABELS.severity[finding.severity] ?? finding.severity)}</td>
     <td class="title-cell">${esc(finding.title)}<small>${esc(finding.task_name)} · ${esc(finding.category || '未分类')}${finding.skill_name ? ` · Skill：${esc(finding.skill_name)}` : finding.prompt_name ? ` · ${esc(finding.prompt_name)}` : ''}</small></td>
     <td class="mono">${esc(finding.file_path || '—')}${finding.line_start ? `:${finding.line_start}${finding.line_end && finding.line_end !== finding.line_start ? `-${finding.line_end}` : ''}` : ''}</td>
@@ -603,6 +720,12 @@ function renderFindings() {
   const statusOptions = Object.entries(LABELS.findingStatus).map(([value, label]) => `<option value="${value}" ${filters.status === value ? 'selected' : ''}>${label}</option>`).join('')
   const severityOptions = Object.entries(LABELS.severity).map(([value, label]) => `<option value="${value}" ${filters.severity === value ? 'selected' : ''}>${label}</option>`).join('')
 
+  const listHtml = findings.length === 0
+    ? `<div class="empty"><strong>没有匹配的漏洞</strong>运行审计任务后，Agent 上报的漏洞会出现在这里。</div>`
+    : `${findingsPaginationHtml(findings.length, totalPages, state.findingsPage)}
+      <div class="table-wrap"><table><thead><tr><th>级别</th><th>漏洞</th><th>位置</th><th>状态</th><th>更新时间</th><th>操作</th></tr></thead><tbody>${rows}</tbody></table></div>
+      ${findingsPaginationHtml(findings.length, totalPages, state.findingsPage)}`
+
   return `
     <div class="panel-head">
       <div><h3>漏洞管理</h3><div class="sub">验证、忽略或删除审计发现的漏洞。忽略与误报不会计入待确认风险。</div></div>
@@ -614,9 +737,7 @@ function renderFindings() {
       <input type="search" data-filter="q" placeholder="搜索标题、文件、分类…" value="${esc(filters.q)}">
       <span class="path">共 ${findings.length} 条</span>
     </div>
-    ${findings.length === 0
-      ? `<div class="empty"><strong>没有匹配的漏洞</strong>运行审计任务后，Agent 上报的漏洞会出现在这里。</div>`
-      : `<div class="table-wrap"><table><thead><tr><th>级别</th><th>漏洞</th><th>位置</th><th>状态</th><th>更新时间</th><th>操作</th></tr></thead><tbody>${rows}</tbody></table></div>`}`
+    ${listHtml}`
 }
 
 function renderPrompts() {
@@ -737,6 +858,8 @@ function bindPanelExtras() {
     panel().querySelectorAll('[data-filter]').forEach(node => {
       node.addEventListener(node.tagName === 'SELECT' ? 'change' : 'input', event => {
         state.filters[event.target.dataset.filter] = event.target.value
+        // 筛选/搜索条件变化后结果集变了，回到第一页。
+        state.findingsPage = 1
         if (event.target.dataset.filter === 'q') state.keepFocus = 'q'
         renderPanel()
       })
@@ -750,6 +873,17 @@ function bindPanelExtras() {
       }
       state.keepFocus = ''
     }
+    // 分页按钮：改页码后面板必须强制重建（diff 渲染会跳过同 HTML 的重建）。
+    panel().querySelectorAll('.page-btn[data-page]').forEach(button => {
+      button.addEventListener('click', event => {
+        event.preventDefault()
+        const page = Number(button.dataset.page)
+        if (!Number.isInteger(page) || page === state.findingsPage) return
+        state.findingsPage = page
+        renderPanel({ force: true })
+        panel().querySelector('.table-wrap')?.scrollTo({ top: 0, behavior: 'smooth' })
+      })
+    })
   }
   if (state.tab === 'settings') {
     const form = document.getElementById('settings-form')
@@ -1388,6 +1522,25 @@ function openExportTaskPicker() {
 
 // ------------------------------------------------------------------ actions
 
+// Run a network action with immediate visual feedback: the button goes busy
+// on click (before the request resolves) so the UI never feels frozen while it
+// waits on the server. Returns to normal on failure.
+async function withBusy(target, fn) {
+  if (target && target.tagName === 'BUTTON') {
+    target.classList.add('is-busy')
+    target.disabled = true
+  }
+  try {
+    return await fn()
+  } catch (error) {
+    if (target && target.tagName === 'BUTTON') {
+      target.classList.remove('is-busy')
+      target.disabled = false
+    }
+    throw error
+  }
+}
+
 async function handleAction(action, target) {
   const id = target.dataset.id
   const task = state.data.tasks.find(item => item.id === id)
@@ -1425,20 +1578,18 @@ async function handleAction(action, target) {
   if (action === 'finding-detail' && finding) return openFindingModal(finding)
 
   if (action === 'run-task' && task) {
-    target.disabled = true
     try {
-      await api(`/tasks/${task.id}/run`, { method: 'POST' })
+      await withBusy(target, () => api(`/tasks/${task.id}/run`, { method: 'POST' }))
       toast('审计已启动')
       await load({ silent: true })
     } catch (error) {
       toast(error.message, true)
-      target.disabled = false
     }
     return
   }
   if (action === 'cancel-task' && task) {
     try {
-      await api(`/tasks/${task.id}/cancel`, { method: 'POST' })
+      await withBusy(target, () => api(`/tasks/${task.id}/cancel`, { method: 'POST' }))
       toast('已请求取消审计')
       await load({ silent: true })
     } catch (error) {
@@ -1448,7 +1599,7 @@ async function handleAction(action, target) {
   }
   if (action === 'pause-task' && task) {
     try {
-      await api(`/tasks/${task.id}/pause`, { method: 'POST' })
+      await withBusy(target, () => api(`/tasks/${task.id}/pause`, { method: 'POST' }))
       toast('已暂停审计，点击「继续」可从中断点恢复')
       await load({ silent: true })
     } catch (error) {
@@ -1458,7 +1609,7 @@ async function handleAction(action, target) {
   }
   if (action === 'resume-task' && task) {
     try {
-      await api(`/tasks/${task.id}/resume`, { method: 'POST' })
+      await withBusy(target, () => api(`/tasks/${task.id}/resume`, { method: 'POST' }))
       toast('已从暂停点继续审计')
       await load({ silent: true })
     } catch (error) {
@@ -1468,8 +1619,9 @@ async function handleAction(action, target) {
   }
   if (action === 'toggle-task' && task) {
     try {
-      await api(`/tasks/${task.id}/toggle`, { method: 'POST', body: { enabled: target.dataset.enabled !== '1' } })
-      toast(target.dataset.enabled === '1' ? '已停用调度' : '已启用调度')
+      const enabled = target.dataset.enabled !== '1'
+      await withBusy(target, () => api(`/tasks/${task.id}/toggle`, { method: 'POST', body: { enabled } }))
+      toast(enabled ? '已启用调度' : '已停用调度')
       await load({ silent: true })
     } catch (error) {
       toast(error.message, true)
@@ -1477,9 +1629,9 @@ async function handleAction(action, target) {
     return
   }
   if (action === 'delete-task' && task) {
-    if (!confirm(`确定删除任务「${task.name}」？关联的漏洞与运行记录会一并删除。`)) return
+    if (!(await confirmDialog(`确定删除任务「${task.name}」？关联的漏洞与运行记录会一并删除。`))) return
     try {
-      await api(`/tasks/${task.id}`, { method: 'DELETE' })
+      await withBusy(target, () => api(`/tasks/${task.id}`, { method: 'DELETE' }))
       toast('任务已删除')
       await load({ silent: true })
     } catch (error) {
@@ -1490,9 +1642,9 @@ async function handleAction(action, target) {
   if (action === 'verify-finding' && finding) return setFindingStatus(finding, 'verified')
   if (action === 'ignore-finding' && finding) return setFindingStatus(finding, 'ignored')
   if (action === 'delete-finding' && finding) {
-    if (!confirm(`确定删除漏洞「${finding.title}」？`)) return
+    if (!(await confirmDialog(`确定删除漏洞「${finding.title}」？`))) return
     try {
-      await api(`/findings/${finding.id}`, { method: 'DELETE' })
+      await withBusy(target, () => api(`/findings/${finding.id}`, { method: 'DELETE' }))
       toast('漏洞记录已删除')
       await load({ silent: true })
     } catch (error) {
@@ -1502,11 +1654,12 @@ async function handleAction(action, target) {
   }
   if (action === 'toggle-prompt' && prompt) {
     try {
-      await api(`/prompts/${prompt.id}`, {
+      const enabled = target.dataset.enabled !== '1'
+      await withBusy(target, () => api(`/prompts/${prompt.id}`, {
         method: 'PUT',
-        body: { enabled: target.dataset.enabled !== '1' },
-      })
-      toast(target.dataset.enabled === '1' ? '提示词已禁用' : '提示词已启用')
+        body: { enabled },
+      }))
+      toast(enabled ? '提示词已启用' : '提示词已禁用')
       await load({ silent: true })
     } catch (error) {
       toast(error.message, true)
@@ -1517,9 +1670,9 @@ async function handleAction(action, target) {
     const message = prompt.builtin
       ? `确定删除内置提示词「${prompt.name}」？插件重启后内置模板会重新创建。`
       : `确定删除提示词「${prompt.name}」？`
-    if (!confirm(message)) return
+    if (!(await confirmDialog(message))) return
     try {
-      await api(`/prompts/${prompt.id}`, { method: 'DELETE' })
+      await withBusy(target, () => api(`/prompts/${prompt.id}`, { method: 'DELETE' }))
       toast('提示词已删除')
       await load({ silent: true })
     } catch (error) {
@@ -1529,11 +1682,12 @@ async function handleAction(action, target) {
   }
   if (action === 'toggle-skill' && skill) {
     try {
-      await api(`/skills/${skill.id}`, {
+      const enabled = target.dataset.enabled !== '1'
+      await withBusy(target, () => api(`/skills/${skill.id}`, {
         method: 'PUT',
-        body: { enabled: target.dataset.enabled !== '1' },
-      })
-      toast(target.dataset.enabled === '1' ? 'Skill 已禁用' : 'Skill 已启用')
+        body: { enabled },
+      }))
+      toast(enabled ? 'Skill 已启用' : 'Skill 已禁用')
       await load({ silent: true })
     } catch (error) {
       toast(error.message, true)
@@ -1541,9 +1695,9 @@ async function handleAction(action, target) {
     return
   }
   if (action === 'delete-skill' && skill) {
-    if (!confirm(`确定删除审计 Skill「${skill.name}」？已被任务引用的 Skill 删除后，相关任务需重新选择。`)) return
+    if (!(await confirmDialog(`确定删除审计 Skill「${skill.name}」？已被任务引用的 Skill 删除后，相关任务需重新选择。`))) return
     try {
-      await api(`/skills/${skill.id}`, { method: 'DELETE' })
+      await withBusy(target, () => api(`/skills/${skill.id}`, { method: 'DELETE' }))
       toast('Skill 已删除')
       await load({ silent: true })
     } catch (error) {
@@ -1557,7 +1711,7 @@ async function handleAction(action, target) {
   }
   if (action === 'pause-run') {
     try {
-      await api(`/runs/${id}/pause`, { method: 'POST' })
+      await withBusy(target, () => api(`/runs/${id}/pause`, { method: 'POST' }))
       toast('已暂停运行，点击「继续」可从中断点恢复')
       await load({ silent: true })
     } catch (error) {
@@ -1567,7 +1721,7 @@ async function handleAction(action, target) {
   }
   if (action === 'resume-run') {
     try {
-      await api(`/runs/${id}/resume`, { method: 'POST' })
+      await withBusy(target, () => api(`/runs/${id}/resume`, { method: 'POST' }))
       toast('已从暂停点继续运行')
       await load({ silent: true })
     } catch (error) {
@@ -1577,7 +1731,7 @@ async function handleAction(action, target) {
   }
   if (action === 'cancel-run') {
     try {
-      await api(`/runs/${id}/cancel`, { method: 'POST' })
+      await withBusy(target, () => api(`/runs/${id}/cancel`, { method: 'POST' }))
       toast('已请求取消运行')
       await load({ silent: true })
     } catch (error) {
@@ -1586,9 +1740,9 @@ async function handleAction(action, target) {
     return
   }
   if (action === 'delete-run') {
-    if (!confirm('确定删除该运行记录？对应的运行日志文件会一并删除。')) return
+    if (!(await confirmDialog('确定删除该运行记录？对应的运行日志文件会一并删除。'))) return
     try {
-      await api(`/runs/${id}`, { method: 'DELETE' })
+      await withBusy(target, () => api(`/runs/${id}`, { method: 'DELETE' }))
       toast('运行记录已删除')
       await load({ silent: true })
     } catch (error) {
@@ -1615,6 +1769,7 @@ function bindEvents() {
     const tab = event.target.closest('[data-tab]')
     if (!tab) return
     state.tab = tab.dataset.tab
+    if (state.tab === 'findings') state.findingsPage = 1
     document.querySelectorAll('.tab').forEach(node => node.classList.toggle('active', node === tab))
     renderPageChrome()
     renderPanel({ force: true })
@@ -1662,7 +1817,15 @@ async function poll() {
 // and the scroll position is never reset mid-interaction.
 document.addEventListener('pointerdown', event => {
   if (event.target.closest?.('#panel')) state.interactingUntil = Date.now() + 1500
+  // Instant tactile feedback: mark the pressed control immediately, before any
+  // network round-trip, so the click visibly "follows the hand".
+  const clickable = event.target.closest?.('button, .tab, [data-action], .prompt-item, .mode-option, .page-btn')
+  if (clickable && !clickable.disabled) clickable.classList.add('is-pressed')
 })
+const clearPressed = () => document.querySelectorAll('.is-pressed').forEach(node => node.classList.remove('is-pressed'))
+document.addEventListener('pointerup', clearPressed)
+document.addEventListener('pointercancel', clearPressed)
+document.addEventListener('pointerleave', clearPressed)
 document.addEventListener('wheel', event => {
   if (event.target.closest?.('#panel')) state.interactingUntil = Date.now() + 800
 }, { passive: true })
