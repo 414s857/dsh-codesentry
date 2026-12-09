@@ -423,8 +423,11 @@ td .btn.small:active { transform: translateY(1px) scale(.99); }
 .tab { transition: background .12s ease, color .12s ease, border-color .12s ease, transform .08s ease; }
 .page-btn { transition: background .1s ease, border-color .1s ease, transform .08s ease; }
 
-/* Smooth programmatic scrolling for the table wrap and page jump. */
-.table-wrap { scroll-behavior: smooth; }
+/* Keep table scrolling native/instant. A smooth scroll-behavior here means every
+   programmatic scrollTop/scrollLeft restoration (the 4s silent refresh) animates
+   instead of snapping, and that glide fights the user's own wheel/drag — the
+   table appears to slide on its own and won't scroll. Instant behavior avoids it. */
+.table-wrap { scroll-behavior: auto; }
 
 /* Rows glide in only when the panel structurally enters (tab switch / first
    paint) — not on every in-place data refresh, which would flicker. */

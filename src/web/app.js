@@ -453,14 +453,26 @@ function captureScroll() {
 
 function restoreScroll(snapshot) {
   if (!snapshot) return
-  window.scrollTo(0, snapshot.y ?? 0)
+  window.scrollTo({ top: snapshot.y ?? 0, left: 0, behavior: 'auto' })
   const wraps = document.querySelectorAll('#panel .table-wrap')
   snapshot.wraps?.forEach((saved, index) => {
     const node = wraps[index]
     if (!node) return
-    node.scrollLeft = saved.left
-    node.scrollTop = saved.top
+    applyScrollInstant(node, saved.left, saved.top)
   })
+}
+
+// Programmatic scroll restoration must be INSTANT. .table-wrap has
+// scroll-behavior:smooth (style.css), so assigning scrollTop/scrollLeft would
+// otherwise animate the jump — during the 4s silent refresh that smooth glide
+// fights the user's own scroll/drag, which reads as "the table keeps sliding
+// on its own / won't scroll". Temporarily force auto for the assignment.
+function applyScrollInstant(node, left, top) {
+  const prev = node.style.scrollBehavior
+  node.style.scrollBehavior = 'auto'
+  if (typeof left === 'number') node.scrollLeft = left
+  if (typeof top === 'number') node.scrollTop = top
+  node.style.scrollBehavior = prev
 }
 
 async function load({ silent = false } = {}) {
@@ -499,13 +511,20 @@ function renderStats() {
     { label: '运行中', value: stats.running, hint: stats.paused ? `<b>${stats.paused}</b> 个已暂停` : '并发审计会话', cls: 'ok', icon: 'running' },
     { label: '待确认漏洞', value: stats.openFindings, hint: `另有 ${stats.verifiedFindings} 已确认 · ${stats.ignoredFindings} 已忽略`, cls: 'warn', icon: 'findings' },
   ]
-  document.getElementById('stats').innerHTML = cards
+  const html = cards
     .map(card => `<div class="kpi ${card.cls}">
       <div class="k-label">${statIcon(card.icon)}${card.label}</div>
       <div class="k-val">${card.value}</div>
       <div class="k-hint">${card.hint}</div>
     </div>`)
     .join('')
+  // Only touch the DOM when the card markup actually changed: rewriting
+  // innerHTML every 4s silent tick causes needless reflow/layout jitter.
+  const host = document.getElementById('stats')
+  if (host.dataset.sig !== html) {
+    host.innerHTML = html
+    host.dataset.sig = html
+  }
   document.getElementById('sys-running').textContent = stats.running
 }
 
@@ -522,9 +541,18 @@ const TOP_ACTIONS = {
 function renderPageChrome() {
   const title = PAGE_TITLES[state.tab] ?? ''
   const pageTitle = document.getElementById('page-title')
-  if (pageTitle) pageTitle.textContent = title
+  if (pageTitle && pageTitle.textContent !== title) pageTitle.textContent = title
   const top = document.getElementById('top-actions')
-  if (top) top.innerHTML = TOP_ACTIONS[state.tab] ?? ''
+  if (top) {
+    const html = TOP_ACTIONS[state.tab] ?? ''
+    // Avoid rebuilding the top action bar on every 4s silent tick — rewriting
+    // innerHTML drops the pressed/focus state and can swallow a click landing
+    // right as the poll fires.
+    if (top.dataset.sig !== html) {
+      top.innerHTML = html
+      top.dataset.sig = html
+    }
+  }
 }
 
 function renderCounts() {
@@ -573,7 +601,7 @@ function paintPanel({ force = false } = {}) {
   // scroll and can swallow an in-flight button click. The volatile "最后活动
   // Ns 前" counter is excluded from the comparison — the 1s ticker updates it
   // in place without a rebuild.
-  const normalize = text => text.replace(/data-since="\d+"/g, 'data-since=""')
+  const normalize = text => text.replace(/data-since="\d+"/g, 'data-since=""').replace(/panel entering/g, 'panel')
   // Row-in animation only when the tab actually changes (or the panel was
   // empty): re-animating every row on an in-place data refresh looks flickery.
   const structural = state.tab !== state.paintedTab || !panel().innerHTML
@@ -604,8 +632,7 @@ function restorePanelScroll(snapshot) {
   if (!snapshot) return
   const wrap = panel().querySelector('.table-wrap')
   if (!wrap) return
-  wrap.scrollLeft = snapshot.left
-  wrap.scrollTop = snapshot.top
+  applyScrollInstant(wrap, snapshot.left, snapshot.top)
 }
 
 function renderTasks() {
@@ -1829,6 +1856,19 @@ document.addEventListener('pointerleave', clearPressed)
 document.addEventListener('wheel', event => {
   if (event.target.closest?.('#panel')) state.interactingUntil = Date.now() + 800
 }, { passive: true })
+// Any pointer motion inside the panel (dragging the scrollbar thumb, selecting
+// text, dragging a horizontal scroll) keeps the freeze alive: a fixed 1500ms
+// window is too short for a slow drag and a mid-drag poll would rebuild the DOM
+// under the cursor, snapping the scrollbar back and cutting the drag off.
+document.addEventListener('pointermove', event => {
+  if (event.buttons && event.target.closest?.('#panel')) state.interactingUntil = Date.now() + 1200
+}, { passive: true })
+// Trackpad / touch scrolling does not always emit wheel; a native scroll event
+// on (or bubbling through) the panel also holds off the silent refresh, so the
+// table never rebuilds while it is being scrolled.
+document.addEventListener('scroll', event => {
+  if (event.target.closest?.('#panel, .table-wrap')) state.interactingUntil = Date.now() + 1000
+}, { passive: true, capture: true })
 
 bindEvents()
 load()
