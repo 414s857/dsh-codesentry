@@ -463,7 +463,8 @@ function extensionOf(name) {
   return index <= 0 ? '' : name.slice(index).toLowerCase()
 }
 
-function isEntryFile(path) {
+/** True for names that look like application entry points or route handlers. */
+export function isEntryFile(path) {
   const base = path.split('/').pop() ?? ''
   if (/^(index|main|app|server|entry|bootstrap|setup|wsgi|asgi|manage)\.(js|mjs|cjs|ts|tsx|jsx|py|rb|go|php)$/i.test(base)) return true
   if (/(route|router|controller|endpoint|api)/i.test(base)) return true

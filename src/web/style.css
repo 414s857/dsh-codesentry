@@ -375,6 +375,22 @@ tbody tr:hover { background: var(--row-hover); }
 .poc { margin: 0; background: #05080c; color: #7ef0e0; border: 1px solid var(--line); border-radius: 8px; padding: 13px 15px; overflow-x: auto; font-family: var(--mono); font-size: 12px; line-height: 1.6; white-space: pre; max-height: 360px; }
 .prose { white-space: pre-wrap; color: var(--ink); font-size: 13px; }
 
+/* ── Code context (finding modal) ──────────────────── */
+.code-context { background: #05080c; border: 1px solid var(--line); border-radius: 8px; overflow: auto; max-height: 420px; font-family: var(--mono); font-size: 12px; line-height: 1.55; padding: 6px 0; }
+.code-line { display: flex; white-space: pre; }
+.code-line.hit { background: rgba(255, 92, 92, 0.14); box-shadow: inset 3px 0 0 var(--danger, #e5534b); }
+.code-ln { flex: 0 0 auto; width: 52px; text-align: right; padding-right: 12px; color: #4a5a6a; user-select: none; }
+.code-text { flex: 1 1 auto; color: #b8c7d8; padding-right: 16px; }
+.context-error { color: var(--muted); font-size: 12px; padding: 8px 0; }
+
+/* ── Batch triage bar ──────────────────────────────── */
+.batch-bar { display: flex; align-items: center; gap: 14px; flex-wrap: wrap; padding: 10px 20px; border-bottom: 1px solid var(--line); background: var(--filters-bg); }
+.batch-bar span { font-size: 13px; color: var(--muted); }
+.batch-bar strong { color: var(--ink); }
+.select-cell { width: 36px; text-align: center; padding-left: 12px !important; padding-right: 0 !important; }
+.select-cell input { cursor: pointer; }
+tr.selected { background: var(--focus-ring, rgba(80, 140, 255, 0.08)); }
+
 /* ── Transfer (import/export) ──────────────────────── */
 .transfer-grid { display: grid; grid-template-columns: 1fr; gap: 10px; }
 .transfer-grid textarea { min-height: 240px; }

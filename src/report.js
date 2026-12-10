@@ -162,42 +162,92 @@ function buildRunComparison(store, taskId, runs, findings) {
 }
 
 /**
- * File-level coverage: denominator is every file the latest run was asked to
- * audit (union of shard file lists; the full-repo walk for single-session
- * runs), numerator is files with at least one finding.
+ * File-level coverage, split into two honest metrics:
+ *
+ * - auditCoveragePct: files the latest run actually READ ÷ files it was asked
+ *   to audit (files ∩ files_read). This is real audit coverage.
+ * - findingsFilePct: files with ≥1 reported finding ÷ audit-scope files. This
+ *   is "share of files that yielded findings" — NOT how much was audited. The
+ *   old single `coveragePct` conflated the two and its numerator/denominator
+ *   came from different sets (any finding ever, any planned file), so it could
+ *   even exceed 100%.
+ *
+ * Planned files and read files are persisted on the run row (files_json /
+ * files_read_json). Legacy runs without that data fall back to the old
+ * re-plan-at-export behaviour and report audit coverage as unavailable.
  */
+const UNREAD_FILES_CAP = 200
+
 function buildFileCoverage(store, task, runs, shards, findings) {
+  const norm = (value) => String(value ?? '').replaceAll('\\', '/')
+  const latest = runs[0]
   let files = []
+  let readFiles = []
+  let readDataAvailable = false
   try {
-    if (shards.length > 0 && runs[0]) {
+    // Preferred source: the latest run's persisted plan + read ledger.
+    if (latest && Array.isArray(latest.files) && latest.files.length) {
+      files = [...new Set(latest.files.map(norm).filter(Boolean))]
+      readFiles = (Array.isArray(latest.files_read) ? latest.files_read : []).map(norm).filter(Boolean)
+      readDataAvailable = true
+    } else if (shards.length > 0 && latest) {
       const seen = new Set()
-      for (const shard of store.listShards(runs[0].id)) {
+      for (const shard of store.listShards(latest.id)) {
         for (const file of shard.files ?? []) {
-          const normalized = String(file ?? '').replaceAll('\\', '/')
+          const normalized = norm(file)
           if (normalized && !seen.has(normalized)) { seen.add(normalized); files.push(normalized) }
         }
+        for (const file of shard.files_read ?? []) {
+          const normalized = norm(file)
+          if (normalized) readFiles.push(normalized)
+        }
       }
+      readDataAvailable = readFiles.length > 0
     } else {
-      files = (planShards(task.repo_path)?.shards?.[0]?.files ?? [])
-        .map(file => String(file ?? '').replaceAll('\\', '/'))
-        .filter(Boolean)
+      // Legacy fallback: re-plan now (may drift from what was actually audited).
+      files = (planShards(task.repo_path)?.shards?.[0]?.files ?? []).map(norm).filter(Boolean)
     }
   } catch {
     files = []
   }
+  const fileSet = new Set(files)
   const totalFiles = files.length
-  const filesWithFindings = new Set(
-    findings.map(finding => String(finding.file_path ?? '').replaceAll('\\', '/')).filter(Boolean),
-  )
-  const byFile = [...filesWithFindings]
-    .map(file => ({ file, findings: findings.filter(finding => String(finding.file_path ?? '').replaceAll('\\', '/') === file).length }))
+
+  // Real audit coverage: read files that fall inside the audit scope.
+  const readInScope = new Set(readFiles.filter(file => fileSet.has(file)))
+  const auditCoveragePct = totalFiles > 0 && readDataAvailable
+    ? Math.min(100, Math.round((readInScope.size / totalFiles) * 100))
+    : null
+
+  // Findings-side metric: scope files that produced at least one finding.
+  const findingsCountByFile = new Map()
+  for (const finding of findings) {
+    const file = norm(finding.file_path)
+    if (!file || !fileSet.has(file)) continue
+    findingsCountByFile.set(file, (findingsCountByFile.get(file) ?? 0) + 1)
+  }
+  const filesWithFindings = findingsCountByFile.size
+  const findingsFilePct = totalFiles > 0 ? Math.round((filesWithFindings / totalFiles) * 100) : 0
+  const byFile = [...findingsCountByFile.entries()]
+    .map(([file, count]) => ({ file, findings: count }))
     .sort((left, right) => right.findings - left.findings)
     .slice(0, 20)
+
+  // Unread files: the actionable gap list — scope files with no read recorded.
+  const unreadAll = files.filter(file => !readInScope.has(file)).sort()
   return {
     totalFiles,
-    filesWithFindings: filesWithFindings.size,
-    coveragePct: totalFiles > 0 ? Math.round((filesWithFindings.size / totalFiles) * 100) : 0,
+    readFileCount: readInScope.size,
+    readDataAvailable,
+    auditCoveragePct,
+    filesWithFindings,
+    findingsFilePct,
+    // Backwards-compatible alias (older consumers / JSON shape).
+    coveragePct: findingsFilePct,
     byFile,
+    unreadCount: unreadAll.length,
+    unreadFiles: unreadAll.slice(0, UNREAD_FILES_CAP),
+    unreadTruncated: unreadAll.length > UNREAD_FILES_CAP,
   }
 }
 
@@ -216,7 +266,7 @@ function buildShardCoverage(store, latestRun) {
       path: shard.path,
       fileCount: total,
       readCount,
-      coverage: total > 0 ? Math.round((readCount / total) * 100) : 0,
+      coverage: total > 0 ? Math.min(100, Math.round((readCount / total) * 100)) : 0,
       status: shard.status,
       statusLabel: SHARD_STATUS_LABELS[shard.status] ?? shard.status,
       summary: shard.summary || '',
@@ -296,15 +346,17 @@ function buildReportMeta(store, task, runs, findings) {
   const latestRun = runs[0]
   const auditMode = task.audit_mode === 'skill' ? 'skill' : 'prompts'
   const skill = auditMode === 'skill' && task.skill_id ? store.getSkill(task.skill_id) : undefined
-  const severityCounts = Object.fromEntries(
-    SEVERITIES.map(severity => [severity, findings.filter(finding => finding.severity === severity).length]),
-  )
-  const statusCounts = Object.fromEntries(
-    Object.keys(STATUS_LABELS).map(status => [status, findings.filter(finding => finding.status === status).length]),
-  )
-  const reviewCounts = Object.fromEntries(
-    REVIEW_STATUSES.map(status => [status, findings.filter(finding => finding.review_status === status).length]),
-  )
+  // Single pass over findings instead of one full filter per bucket. Findings are
+  // counted into all three tallies at once; unknown keys are ignored (matching
+  // the previous filter semantics, which only matched the canonical values).
+  const severityCounts = Object.fromEntries(SEVERITIES.map(severity => [severity, 0]))
+  const statusCounts = Object.fromEntries(Object.keys(STATUS_LABELS).map(status => [status, 0]))
+  const reviewCounts = Object.fromEntries(REVIEW_STATUSES.map(status => [status, 0]))
+  for (const finding of findings) {
+    if (Object.hasOwn(severityCounts, finding.severity)) severityCounts[finding.severity] += 1
+    if (Object.hasOwn(statusCounts, finding.status)) statusCounts[finding.status] += 1
+    if (Object.hasOwn(reviewCounts, finding.review_status)) reviewCounts[finding.review_status] += 1
+  }
   const reviewTotal = REVIEW_STATUSES
     .filter(status => status !== 'pending')
     .reduce((sum, status) => sum + reviewCounts[status], 0)
@@ -352,6 +404,37 @@ function orderedFindings(findings) {
 
 function findingNumber(index) {
   return `VULN-${String(index + 1).padStart(3, '0')}`
+}
+
+/**
+ * Assign each finding in the main report a stable, 1-based VULN number.
+ * The number is the finding's position in the same order the detail section
+ * renders (severity groups over `mainFindings`), so the 重点漏洞 summary and the
+ * 漏洞详情 headings never disagree. Keyed by object reference — immune to
+ * duplicate/missing `id` — and mirroring the review filter exactly.
+ */
+function buildFindingNumberMap(findings) {
+  const sorted = orderedFindings(findings)
+  const reviewActive = hasReviewData(findings)
+  const mainFindings = reviewActive
+    ? sorted.filter(finding => finding.review_status === 'confirmed')
+    : sorted
+  const numbers = new Map()
+  let n = 0
+  for (const severity of SEVERITIES) {
+    for (const finding of mainFindings) {
+      if (finding.severity !== severity) continue
+      n += 1
+      numbers.set(finding, n)
+    }
+  }
+  return numbers
+}
+
+/** Number badge for a finding, falling back to a dash when it is not in the main body. */
+function findingNumberOf(numbers, finding) {
+  const n = numbers.get(finding)
+  return n === undefined ? '—' : findingNumber(n - 1)
 }
 
 function findingLocation(finding) {
@@ -470,11 +553,12 @@ function renderMarkdownReport(task, runs, findings, coverage, meta, shards = [],
   if (meta.total > 0) {
     lines.push('### 重点漏洞')
     lines.push('')
+    const numbers = buildFindingNumberMap(findings)
     const topFindings = hasReviewData(findings)
       ? sorted.filter(finding => finding.review_status === 'confirmed').slice(0, 5)
       : sorted.slice(0, 5)
-    for (const [index, finding] of topFindings.entries()) {
-      lines.push(`${index + 1}. **${findingNumber(index)}｜${finding.title}** — ${SEVERITY_LABELS[finding.severity] ?? finding.severity}（${STATUS_LABELS[finding.status] ?? finding.status}），\`${findingLocation(finding)}\``)
+    for (const finding of topFindings) {
+      lines.push(`${findingNumberOf(numbers, finding)}｜**${escapeCell(finding.title)}** — ${SEVERITY_LABELS[finding.severity] ?? finding.severity}（${STATUS_LABELS[finding.status] ?? finding.status}），\`${escapeCell(findingLocation(finding))}\``)
     }
     lines.push('')
   }
@@ -529,7 +613,7 @@ function renderMarkdownReport(task, runs, findings, coverage, meta, shards = [],
     const fileTotal = shards.reduce((sum, shard) => sum + shard.fileCount, 0)
     lines.push('### 切片覆盖明细')
     lines.push('')
-    lines.push(`> 本次运行把仓库切成 ${shards.length} 个切片，每个切片由独立会话审计。已上报已读文件 ${readTotal} / ${fileTotal} 个（${fileTotal > 0 ? Math.round((readTotal / fileTotal) * 100) : 0}%）。`)
+    lines.push(`> 本次运行把仓库切成 ${shards.length} 个切片，每个切片由独立会话审计。已上报已读文件 ${readTotal} / ${fileTotal} 个（${fileTotal > 0 ? Math.min(100, Math.round((readTotal / fileTotal) * 100)) : 0}%）。`)
     lines.push('')
     lines.push('| # | 切片 | 路径 | 文件数 | 已读 | 覆盖率 | 状态 | 摘要 |')
     lines.push('| --- | --- | --- | --- | --- | --- | --- | --- |')
@@ -548,7 +632,12 @@ function renderMarkdownReport(task, runs, findings, coverage, meta, shards = [],
   if (fileCoverage && fileCoverage.totalFiles > 0) {
     lines.push('### 按文件覆盖')
     lines.push('')
-    lines.push(`> 最新一轮审计范围内共 ${fileCoverage.totalFiles} 个文件，其中 ${fileCoverage.filesWithFindings} 个文件存在上报的漏洞（${fileCoverage.coveragePct}%）。有发现的文件不等于已充分审计，请结合切片已读台账综合判断。`)
+    if (fileCoverage.readDataAvailable && fileCoverage.auditCoveragePct !== null) {
+      lines.push(`> 真实审计覆盖率：审计范围内共 ${fileCoverage.totalFiles} 个文件，已读取审计 ${fileCoverage.readFileCount} 个（${fileCoverage.auditCoveragePct}%），未读 ${fileCoverage.unreadCount} 个。`)
+    } else {
+      lines.push(`> 审计范围内共 ${fileCoverage.totalFiles} 个文件（本轮未记录文件读取台账，无法计算真实审计覆盖率）。`)
+    }
+    lines.push(`> 另有 ${fileCoverage.filesWithFindings} 个文件上报了漏洞（占有发现的文件比对口径 ${fileCoverage.findingsFilePct}%）。有发现不等于已充分审计。`)
     lines.push('')
     lines.push('| 文件 | 上报漏洞数 |')
     lines.push('| --- | --- |')
@@ -559,6 +648,18 @@ function renderMarkdownReport(task, runs, findings, coverage, meta, shards = [],
       lines.push(`| …（其余 ${fileCoverage.filesWithFindings - fileCoverage.byFile.length} 个文件见漏洞详情） | … |`)
     }
     lines.push('')
+    // Unread file list — the actionable gap: files in scope never opened.
+    if (fileCoverage.readDataAvailable && fileCoverage.unreadCount > 0) {
+      lines.push(`### 未读文件清单（${fileCoverage.unreadCount} 个，按路径排序）`)
+      lines.push('')
+      lines.push('> 以下文件在最新一轮审计中未被读取，可能未被审计。下一轮可针对此清单补审。')
+      lines.push('')
+      for (const file of fileCoverage.unreadFiles) lines.push(`- \`${file}\``)
+      if (fileCoverage.unreadTruncated) {
+        lines.push(`- …（仅列出前 ${fileCoverage.unreadFiles.length} 个，共 ${fileCoverage.unreadCount} 个）`)
+      }
+      lines.push('')
+    }
   }
 
   lines.push('## 五、漏洞详情')
@@ -577,15 +678,14 @@ function renderMarkdownReport(task, runs, findings, coverage, meta, shards = [],
     lines.push(`> 独立复核已完成：${meta.reviewCounts.confirmed ?? 0} 个确认进入主报告，${meta.reviewCounts['needs-review'] ?? 0} 个需人工复核，${meta.reviewCounts.rejected ?? 0} 个被否决（详见「六」之后的复核小节）。`)
     lines.push('')
   }
-  let number = 0
+  const numbers = buildFindingNumberMap(findings)
   for (const severity of SEVERITIES) {
     const group = mainFindings.filter(finding => finding.severity === severity)
     if (group.length === 0) continue
     lines.push(`### ${SEVERITY_LABELS[severity]}（${group.length}）`)
     lines.push('')
     for (const finding of group) {
-      number += 1
-      lines.push(`#### ${findingNumber(number - 1)}｜${finding.title}`)
+      lines.push(`#### ${findingNumberOf(numbers, finding)}｜${escapeCell(finding.title)}`)
       lines.push('')
       lines.push('| 项目 | 内容 |')
       lines.push('| --- | --- |')
@@ -727,7 +827,13 @@ function renderHtmlReport(task, runs, findings, coverage, meta, shards = [], run
     : sorted
   const needsReviewFindings = sorted.filter(finding => finding.review_status === 'needs-review')
   const rejectedFindings = sorted.filter(finding => finding.review_status === 'rejected')
-  const numberMap = new Map(mainFindings.map((finding, index) => [finding.id, findingNumber(index)]))
+  // Reference-keyed so duplicate/missing ids can never collapse two findings
+  // onto one number; `mainFindings` is already in the render order.
+  const findingNumbers = new Map(mainFindings.map((finding, index) => [finding, index + 1]))
+  const findingNumberById = finding => {
+    const n = findingNumbers.get(finding)
+    return n === undefined ? '—' : findingNumber(n - 1)
+  }
 
   const severityTiles = SEVERITIES
     .map(severity => `<div class="tile sev-tile ${severity}"><span>${SEVERITY_LABELS[severity]}</span><b>${meta.severityCounts[severity]}</b></div>`)
@@ -751,7 +857,7 @@ function renderHtmlReport(task, runs, findings, coverage, meta, shards = [], run
 
   const findingCards = mainFindings.map(finding => {
     const sev = SEVERITIES.includes(finding.severity) ? finding.severity : 'info'
-    const id = numberMap.get(finding.id)
+    const id = findingNumberById(finding)
     const poc = finding.poc
       ? `<pre class="poc"><code>${escapeHtml(mdBlock(finding.poc))}</code></pre>`
       : '<p class="muted">该漏洞未附 PoC 请求包，通常属于需本地条件、依赖内部状态或需人工构造请求的场景。请结合「触发路径」与证据代码进行复现验证。</p>'
@@ -781,10 +887,12 @@ function renderHtmlReport(task, runs, findings, coverage, meta, shards = [], run
 </article>`
   })
 
+  const cardByFinding = new Map(mainFindings.map((finding, index) => [finding, findingCards[index]]))
+
   const groupedFindings = SEVERITIES.map(severity => {
     const group = mainFindings.filter(finding => finding.severity === severity)
     if (group.length === 0) return ''
-    const cards = group.map(finding => findingCards[mainFindings.indexOf(finding)]).join('\n')
+    const cards = group.map(finding => cardByFinding.get(finding)).join('\n')
     return `<div class="sev-group ${severity}"><h3 class="group-title"><span class="sev ${severity}">${SEVERITY_LABELS[severity]}</span>${group.length} 个漏洞</h3>${cards}</div>`
   }).join('\n')
 
@@ -795,7 +903,8 @@ function renderHtmlReport(task, runs, findings, coverage, meta, shards = [], run
 
   const topFindings = mainFindings.slice(0, 5).map(finding => {
     const sev = SEVERITIES.includes(finding.severity) ? finding.severity : 'info'
-    return `<li><a href="#vuln-${numberMap.get(finding.id)}"><span class="mono">${numberMap.get(finding.id)}</span> ${escapeHtml(finding.title)}</a><span class="sev ${sev}">${SEVERITY_LABELS[sev] ?? escapeHtml(sev)}</span><code>${escapeHtml(findingLocation(finding))}</code></li>`
+    const num = findingNumberById(finding)
+    return `<li><a href="#vuln-${num}"><span class="mono">${num}</span> ${escapeHtml(finding.title)}</a><span class="sev ${sev}">${SEVERITY_LABELS[sev] ?? escapeHtml(sev)}</span><code>${escapeHtml(findingLocation(finding))}</code></li>`
   }).join('')
 
   const severityRows = SEVERITIES.map(severity => {
@@ -814,8 +923,20 @@ function renderHtmlReport(task, runs, findings, coverage, meta, shards = [], run
     .map(item => `<tr><td><code>${escapeHtml(item.file)}</code></td><td>${item.findings}</td></tr>`)
     .join('')
   const fileCoverageNote = fileCoverage && fileCoverage.totalFiles > 0
-    ? `<p class="muted">最新一轮审计范围内共 ${fileCoverage.totalFiles} 个文件，其中 ${fileCoverage.filesWithFindings} 个文件存在上报的漏洞（${fileCoverage.coveragePct}%）。有发现不等于已充分审计，请结合切片已读台账综合判断。</p>
-    <table><thead><tr><th>文件</th><th>上报漏洞数</th></tr></thead><tbody>${fileCoverageRows}</tbody></table>`
+    ? (() => {
+        const auditLine = fileCoverage.readDataAvailable && fileCoverage.auditCoveragePct !== null
+          ? `真实审计覆盖率：范围内共 ${fileCoverage.totalFiles} 个文件，已读取审计 ${fileCoverage.readFileCount} 个（${fileCoverage.auditCoveragePct}%），未读 ${fileCoverage.unreadCount} 个。`
+          : `审计范围内共 ${fileCoverage.totalFiles} 个文件（本轮未记录文件读取台账，无法计算真实审计覆盖率）。`
+        const unreadBlock = fileCoverage.readDataAvailable && fileCoverage.unreadCount > 0
+          ? `<h4>未读文件清单（${fileCoverage.unreadCount} 个）</h4>
+    <p class="muted">以下文件在最新一轮审计中未被读取，可能未被审计，下一轮可针对性补审。</p>
+    <ul class="unread-files">${fileCoverage.unreadFiles.map(file => `<li><code>${escapeHtml(file)}</code></li>`).join('')}${fileCoverage.unreadTruncated ? `<li class="muted">…（仅列出前 ${fileCoverage.unreadFiles.length} 个，共 ${fileCoverage.unreadCount} 个）</li>` : ''}</ul>`
+          : ''
+        return `<p class="muted">${auditLine}</p>
+    <p class="muted">另有 ${fileCoverage.filesWithFindings} 个文件上报了漏洞（占有发现的文件比对口径 ${fileCoverage.findingsFilePct}%）。有发现不等于已充分审计。</p>
+    <table><thead><tr><th>文件</th><th>上报漏洞数</th></tr></thead><tbody>${fileCoverageRows}</tbody></table>
+    ${unreadBlock}`
+      })()
     : ''
   const runComparisonBlock = runComparison
     ? `<div class="sub-block">
@@ -832,7 +953,7 @@ function renderHtmlReport(task, runs, findings, coverage, meta, shards = [], run
   const shardSection = shards.length > 0
     ? `<div id="shards" class="sub-block">
     <h3>切片覆盖明细</h3>
-    <p class="muted">本次运行把仓库切成 ${shards.length} 个切片，每个切片由独立会话审计。已上报已读文件 ${shardReadTotal} / ${shardFileTotal} 个（${shardFileTotal > 0 ? Math.round((shardReadTotal / shardFileTotal) * 100) : 0}%）。${shardUnread > 0 ? `有 ${shardUnread} 个切片未上报全部已读文件，可能存在未审计的文件。` : ''}</p>
+    <p class="muted">本次运行把仓库切成 ${shards.length} 个切片，每个切片由独立会话审计。已上报已读文件 ${shardReadTotal} / ${shardFileTotal} 个（${shardFileTotal > 0 ? Math.min(100, Math.round((shardReadTotal / shardFileTotal) * 100)) : 0}%）。${shardUnread > 0 ? `有 ${shardUnread} 个切片未上报全部已读文件，可能存在未审计的文件。` : ''}</p>
     <table>
       <thead><tr><th>#</th><th>切片</th><th>路径</th><th>文件数</th><th>已读</th><th>覆盖率</th><th>状态</th><th>摘要</th></tr></thead>
       <tbody>${shardRows}</tbody>

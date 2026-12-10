@@ -14,6 +14,9 @@ export class AuditStore {
     this.db = new DatabaseSync(this.dbPath)
     this.db.exec('PRAGMA journal_mode = WAL')
     this.db.exec('PRAGMA foreign_keys = ON')
+    // Concurrent access (web server + runner + scheduler) otherwise fails
+    // immediately with SQLITE_BUSY instead of waiting for the WAL lock.
+    this.db.exec('PRAGMA busy_timeout = 5000')
     this.migrate()
     this.seedBuiltinPrompts()
     this.seedBuiltinSkills()
@@ -146,6 +149,10 @@ export class AuditStore {
     this.db.exec('CREATE INDEX IF NOT EXISTS idx_findings_shard ON findings(shard_id);')
     this.ensureColumn('runs', 'progress_json', "TEXT NOT NULL DEFAULT '{}'")
     this.ensureColumn('runs', 'skill_report', "TEXT NOT NULL DEFAULT ''")
+    // Coverage台账持久化：本轮审计计划文件清单 + 实际读取文件清单，供报告
+    // 计算真实审计覆盖率与「未读文件清单」，不再依赖导出时现场重新扫描。
+    this.ensureColumn('runs', 'files_json', "TEXT NOT NULL DEFAULT '[]'")
+    this.ensureColumn('runs', 'files_read_json', "TEXT NOT NULL DEFAULT '[]'")
     this.ensureColumn('findings', 'poc', "TEXT NOT NULL DEFAULT ''")
     this.ensureColumn('findings', 'cwe_id', "TEXT NOT NULL DEFAULT ''")
     this.ensureColumn('findings', 'confidence', "TEXT NOT NULL DEFAULT 'medium'")
@@ -525,7 +532,7 @@ export class AuditStore {
     const next = { ...current, ...patch }
     this.db.prepare(
       `UPDATE runs SET status = ?, finished_at = ?, session_id = ?, trajectory_path = ?, summary = ?,
-        error = ?, findings_count = ?, progress_json = ?, skill_report = ?
+        error = ?, findings_count = ?, progress_json = ?, skill_report = ?, files_json = ?, files_read_json = ?
        WHERE id = ?`,
     ).run(
       next.status,
@@ -537,6 +544,8 @@ export class AuditStore {
       next.findings_count ?? 0,
       JSON.stringify(next.progress ?? {}),
       next.skill_report ?? '',
+      JSON.stringify(Array.isArray(next.files) ? next.files : []),
+      JSON.stringify(Array.isArray(next.files_read) ? next.files_read : []),
       id,
     )
     return this.getRun(id)
@@ -575,44 +584,6 @@ export class AuditStore {
   addFinding(taskId, input) {
     const stamp = nowIso()
     const fingerprint = input.fingerprint
-    const existing = this.db
-      .prepare('SELECT id, cwe_id, confidence FROM findings WHERE task_id = ? AND fingerprint = ?')
-      .get(taskId, fingerprint)
-    if (existing) {
-      // Keep previously stored cwe/confidence when a re-report omits them,
-      // so an update never silently erases classification fields.
-      const cweId = input.cwe_id !== undefined ? String(input.cwe_id ?? '') : existing.cwe_id
-      const confidence = input.confidence !== undefined && ['high', 'medium', 'low'].includes(input.confidence)
-        ? input.confidence
-        : existing.confidence
-      this.db.prepare(
-        `UPDATE findings SET description = ?, evidence = ?, recommendation = ?, poc = ?, code_snippet = ?,
-          severity = ?, category = ?, file_path = ?, line_start = ?, line_end = ?, prompt_id = ?, skill_id = ?,
-          shard_id = ?, cwe_id = ?, confidence = ?, run_id = ?, updated_at = ?
-         WHERE id = ?`,
-      ).run(
-        input.description ?? '',
-        input.evidence ?? '',
-        input.recommendation ?? '',
-        input.poc ?? '',
-        input.code_snippet ?? '',
-        input.severity ?? 'medium',
-        input.category ?? '',
-        input.file_path ?? '',
-        input.line_start ?? null,
-        input.line_end ?? null,
-        input.prompt_id ?? null,
-        input.skill_id ?? '',
-        input.shard_id ?? '',
-        cweId,
-        confidence,
-        input.run_id ?? null,
-        stamp,
-        existing.id,
-      )
-      this.recordRunFinding(input.run_id, taskId, fingerprint, stamp)
-      return { finding: this.getFinding(existing.id), created: false }
-    }
     const id = newId('f')
     // review_status/review_note are usually left to the default ('pending'), but
     // deterministic findings (dependency/SCA matches) may be pre-confirmed at
@@ -620,11 +591,38 @@ export class AuditStore {
     const reviewStatus = ['pending', 'confirmed', 'needs-review', 'rejected'].includes(input.review_status)
       ? input.review_status
       : 'pending'
+    // Atomic upsert. The old SELECT-then-UPDATE/INSERT raced when parallel
+    // shard sessions reported the same fingerprint: one branch lost the
+    // finding to the UNIQUE constraint with no error handling. ON CONFLICT
+    // keeps the write atomic. Update semantics are "explicit non-empty value
+    // wins, otherwise keep the stored field": a re-report that omits a field
+    // no longer erases what an earlier report stored. title is now updatable
+    // (the old UPDATE column list dropped it, so a re-named finding kept a
+    // stale title forever).
     this.db.prepare(
       `INSERT INTO findings (id, task_id, run_id, prompt_id, skill_id, shard_id, title, severity, category, file_path,
         line_start, line_end, code_snippet, description, evidence, recommendation, poc, cwe_id, confidence,
         status, status_note, fingerprint, review_status, review_note, reviewed_at, review_run_id, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'open', '', ?, ?, ?, ?, ?, ?, ?)`,
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'open', '', ?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT(task_id, fingerprint) DO UPDATE SET
+         title = CASE WHEN excluded.title != '' THEN excluded.title ELSE findings.title END,
+         description = CASE WHEN excluded.description != '' THEN excluded.description ELSE findings.description END,
+         evidence = CASE WHEN excluded.evidence != '' THEN excluded.evidence ELSE findings.evidence END,
+         recommendation = CASE WHEN excluded.recommendation != '' THEN excluded.recommendation ELSE findings.recommendation END,
+         poc = CASE WHEN excluded.poc != '' THEN excluded.poc ELSE findings.poc END,
+         code_snippet = CASE WHEN excluded.code_snippet != '' THEN excluded.code_snippet ELSE findings.code_snippet END,
+         severity = CASE WHEN excluded.severity != '' THEN excluded.severity ELSE findings.severity END,
+         category = CASE WHEN excluded.category != '' THEN excluded.category ELSE findings.category END,
+         file_path = CASE WHEN excluded.file_path != '' THEN excluded.file_path ELSE findings.file_path END,
+         line_start = CASE WHEN excluded.line_start IS NOT NULL THEN excluded.line_start ELSE findings.line_start END,
+         line_end = CASE WHEN excluded.line_end IS NOT NULL THEN excluded.line_end ELSE findings.line_end END,
+         prompt_id = CASE WHEN excluded.prompt_id IS NOT NULL THEN excluded.prompt_id ELSE findings.prompt_id END,
+         skill_id = CASE WHEN excluded.skill_id != '' THEN excluded.skill_id ELSE findings.skill_id END,
+         shard_id = CASE WHEN excluded.shard_id != '' THEN excluded.shard_id ELSE findings.shard_id END,
+         cwe_id = CASE WHEN excluded.cwe_id != '' THEN excluded.cwe_id ELSE findings.cwe_id END,
+         confidence = CASE WHEN excluded.confidence IN ('high','medium','low') THEN excluded.confidence ELSE findings.confidence END,
+         run_id = CASE WHEN excluded.run_id IS NOT NULL THEN excluded.run_id ELSE findings.run_id END,
+         updated_at = excluded.updated_at`,
     ).run(
       id,
       taskId,
@@ -653,8 +651,13 @@ export class AuditStore {
       stamp,
       stamp,
     )
+    // The surviving row: our freshly inserted id, or the pre-existing row the
+    // conflict updated. Read atomically after the upsert — no race window.
+    const surviving = this.db
+      .prepare('SELECT id FROM findings WHERE task_id = ? AND fingerprint = ?')
+      .get(taskId, fingerprint)
     this.recordRunFinding(input.run_id, taskId, fingerprint, stamp)
-    return { finding: this.getFinding(id), created: true }
+    return { finding: this.getFinding(surviving.id), created: surviving.id === id }
   }
 
   getFinding(id) {
@@ -891,6 +894,8 @@ export class AuditStore {
       findings_count: Number(row.findings_count ?? 0),
       progress: parseJson(row.progress_json, {}),
       skill_report: row.skill_report ?? '',
+      files: parseJson(row.files_json, []),
+      files_read: parseJson(row.files_read_json, []),
     }
   }
 

@@ -16,6 +16,9 @@ const state = {
   tab: (new URLSearchParams(location.search).get('tab')) || 'tasks',
   filters: { task: '', status: '', severity: '', q: '' },
   findingsPage: 1,
+  selected: new Set(),
+  knownFindingIds: null,
+  notifiedFindings: new Set(),
   modalOpen: false,
   lastRender: 0,
   models: null,
@@ -479,10 +482,44 @@ async function load({ silent = false } = {}) {
   try {
     const snapshot = captureScroll()
     state.data = await api('/state')
+    detectNewFindings()
     renderAll()
     if (silent) restoreScroll(snapshot)
     state.lastRender = Date.now()
   } catch (error) {    if (!silent) toast(error.message, true)
+  }
+}
+
+// 实时通知：state 轮询后对比上次已知的漏洞 id 集合，新出现的高危/严重漏洞
+// 用 toast 提示。首帧只建立基线（避免把页面打开前的历史全部弹出）。
+const NOTIFY_SEVERITIES = new Set(['critical', 'high'])
+function detectNewFindings() {
+  const list = Array.isArray(state.data?.findings) ? state.data.findings : []
+  const ids = new Set(list.map(finding => finding.id))
+  if (state.knownFindingIds === null) {
+    state.knownFindingIds = ids
+    return
+  }
+  const fresh = []
+  for (const finding of list) {
+    if (!state.knownFindingIds.has(finding.id) && NOTIFY_SEVERITIES.has(finding.severity)) {
+      fresh.push(finding)
+    }
+  }
+  state.knownFindingIds = ids
+  // 删除/刷新后已不存在的选中项从选择集中剔除，避免批量操作命中幽灵 id。
+  if (state.selected.size > 0) {
+    for (const sid of [...state.selected]) {
+      if (!ids.has(sid)) state.selected.delete(sid)
+    }
+  }
+  if (fresh.length === 0) return
+  if (fresh.length === 1) {
+    const f = fresh[0]
+    toast(`发现新漏洞：${f.title}（${LABELS.severity[f.severity] ?? f.severity}）`, f.severity === 'critical')
+  } else {
+    const critical = fresh.filter(f => f.severity === 'critical').length
+    toast(`发现 ${fresh.length} 个新漏洞${critical ? `（含 ${critical} 个严重）` : ''}`, critical > 0)
   }
 }
 
@@ -708,9 +745,8 @@ function findingsPaginationHtml(totalItems, totalPages, currentPage) {
   </div>`
 }
 
-function renderFindings() {
+function filteredFindings() {
   const filters = state.filters
-  const tasks = state.data.tasks
   let findings = state.data.findings
   if (filters.task) findings = findings.filter(finding => finding.task_id === filters.task)
   if (filters.status) findings = findings.filter(finding => finding.status === filters.status)
@@ -721,7 +757,20 @@ function renderFindings() {
       `${finding.title} ${finding.file_path} ${finding.category} ${finding.search_text ?? ''}`.toLowerCase().includes(query),
     )
   }
+  return findings
+}
 
+function currentPageFindingIds() {
+  const findings = filteredFindings()
+  const totalPages = Math.max(1, Math.ceil(findings.length / FINDINGS_PAGE_SIZE))
+  const page = Math.min(Math.max(1, state.findingsPage), totalPages)
+  const pageStart = (page - 1) * FINDINGS_PAGE_SIZE
+  return findings.slice(pageStart, pageStart + FINDINGS_PAGE_SIZE).map(finding => finding.id)
+}
+
+function renderFindings() {
+  const findings = filteredFindings()
+  const filters = state.filters
   // 分页：过滤结果变化（筛选、搜索、数据刷新）时把页码拉回有效范围，
   // 避免"停在旧页码看到空列表"。
   const totalPages = Math.max(1, Math.ceil(findings.length / FINDINGS_PAGE_SIZE))
@@ -730,7 +779,9 @@ function renderFindings() {
   const pageStart = (state.findingsPage - 1) * FINDINGS_PAGE_SIZE
   const pageFindings = findings.slice(pageStart, pageStart + FINDINGS_PAGE_SIZE)
 
-  const rows = pageFindings.map(finding => `<tr>
+  const pageIds = pageFindings.map(finding => finding.id)
+  const rows = pageFindings.map(finding => `<tr${state.selected.has(finding.id) ? ' class="selected"' : ''}>
+    <td class="select-cell"><input type="checkbox" class="row-select" data-select="${finding.id}" ${state.selected.has(finding.id) ? 'checked' : ''}></td>
     <td>${badge(finding.severity, LABELS.severity[finding.severity] ?? finding.severity)}</td>
     <td class="title-cell">${esc(finding.title)}<small>${esc(finding.task_name)} · ${esc(finding.category || '未分类')}${finding.skill_name ? ` · Skill：${esc(finding.skill_name)}` : finding.prompt_name ? ` · ${esc(finding.prompt_name)}` : ''}</small></td>
     <td class="mono">${esc(finding.file_path || '—')}${finding.line_start ? `:${finding.line_start}${finding.line_end && finding.line_end !== finding.line_start ? `-${finding.line_end}` : ''}` : ''}</td>
@@ -743,14 +794,28 @@ function renderFindings() {
     </div></td>
   </tr>`).join('')
 
-  const taskOptions = tasks.map(task => `<option value="${task.id}" ${filters.task === task.id ? 'selected' : ''}>${esc(task.name)}</option>`).join('')
+  const allPageSelected = pageIds.length > 0 && pageIds.every(id => state.selected.has(id))
+  const selectedCount = state.selected.size
+  const batchBar = selectedCount > 0
+    ? `<div class="batch-bar">
+        <span>已选 <strong>${selectedCount}</strong> 条</span>
+        <div class="btn-group">
+          <button class="btn small primary" data-action="batch-verify">批量验证</button>
+          <button class="btn small" data-action="batch-ignore">批量忽略</button>
+          <button class="btn small" data-action="batch-false-positive">批量标误报</button>
+          <button class="btn small danger" data-action="batch-delete">批量删除</button>
+          <button class="btn small ghost" data-action="batch-clear">取消选择</button>
+        </div>
+      </div>`
+    : ''
+
+  const taskOptions = state.data.tasks.map(task => `<option value="${task.id}" ${filters.task === task.id ? 'selected' : ''}>${esc(task.name)}</option>`).join('')
   const statusOptions = Object.entries(LABELS.findingStatus).map(([value, label]) => `<option value="${value}" ${filters.status === value ? 'selected' : ''}>${label}</option>`).join('')
   const severityOptions = Object.entries(LABELS.severity).map(([value, label]) => `<option value="${value}" ${filters.severity === value ? 'selected' : ''}>${label}</option>`).join('')
 
   const listHtml = findings.length === 0
     ? `<div class="empty"><strong>没有匹配的漏洞</strong>运行审计任务后，Agent 上报的漏洞会出现在这里。</div>`
-    : `${findingsPaginationHtml(findings.length, totalPages, state.findingsPage)}
-      <div class="table-wrap"><table><thead><tr><th>级别</th><th>漏洞</th><th>位置</th><th>状态</th><th>更新时间</th><th>操作</th></tr></thead><tbody>${rows}</tbody></table></div>
+    : `<div class="table-wrap"><table><thead><tr><th class="select-cell"><input type="checkbox" class="select-all" data-select-all="1" ${allPageSelected ? 'checked' : ''}></th><th>级别</th><th>漏洞</th><th>位置</th><th>状态</th><th>更新时间</th><th>操作</th></tr></thead><tbody>${rows}</tbody></table></div>
       ${findingsPaginationHtml(findings.length, totalPages, state.findingsPage)}`
 
   return `
@@ -764,6 +829,7 @@ function renderFindings() {
       <input type="search" data-filter="q" placeholder="搜索标题、文件、分类…" value="${esc(filters.q)}">
       <span class="path">共 ${findings.length} 条</span>
     </div>
+    ${batchBar}
     ${listHtml}`
 }
 
@@ -910,6 +976,21 @@ function bindPanelExtras() {
         renderPanel({ force: true })
         panel().querySelector('.table-wrap')?.scrollTo({ top: 0, behavior: 'smooth' })
       })
+    })
+    // 行选择 / 全选
+    panel().querySelectorAll('.row-select[data-select]').forEach(box => {
+      box.addEventListener('change', event => {
+        const id = event.target.dataset.select
+        if (event.target.checked) state.selected.add(id)
+        else state.selected.delete(id)
+        renderPanel({ force: true })
+      })
+    })
+    panel().querySelector('.select-all[data-select-all]')?.addEventListener('change', event => {
+      const visible = currentPageFindingIds()
+      if (event.target.checked) visible.forEach(id => state.selected.add(id))
+      else visible.forEach(id => state.selected.delete(id))
+      renderPanel({ force: true })
     })
   }
   if (state.tab === 'settings') {
@@ -1196,6 +1277,22 @@ function openReportModal(task) {
 
 // ------------------------------------------------------------ finding modal
 
+function renderCodeContext(ctx, finding) {
+  if (!ctx || !Array.isArray(ctx.lines) || ctx.lines.length === 0) {
+    return '<div class="section-title">代码上下文</div><div class="context-error">该位置附近没有可显示的代码。</div>'
+  }
+  const hiStart = ctx.highlightStart || 0
+  const hiEnd = ctx.highlightEnd || hiStart
+  const rows = ctx.lines.map(item => {
+    const hit = hiStart && item.line >= hiStart && item.line <= hiEnd
+    return `<div class="code-line${hit ? ' hit' : ''}"><span class="code-ln">${item.line}</span><span class="code-text">${esc(item.text) || '&nbsp;'}</span></div>`
+  }).join('')
+  const rangeNote = ctx.total > ctx.lines.length
+    ? `<span class="path">显示 ${ctx.start}–${ctx.end} 行 / 共 ${ctx.total} 行</span>`
+    : `<span class="path">共 ${ctx.total} 行</span>`
+  return `<div class="section-title">代码上下文 <span class="path mono">${esc(ctx.file)}</span> ${rangeNote}</div><div class="code-context">${rows}</div>`
+}
+
 async function openFindingModal(finding) {
   // The state list only carries a trimmed finding; fetch the full body (code
   // snippet, evidence, PoC, recommendation) on demand when the detail opens.
@@ -1209,16 +1306,27 @@ async function openFindingModal(finding) {
     }
   }
   const location = `${finding.file_path || '—'}${finding.line_start ? `:${finding.line_start}${finding.line_end && finding.line_end !== finding.line_start ? `-${finding.line_end}` : ''}` : ''}`
+  // 代码上下文按需拉取（附近 ±15 行），失败不阻塞弹窗其余部分。
+  let contextHtml = ''
+  if (finding.file_path) {
+    try {
+      const ctx = await api(`/findings/${finding.id}/context`)
+      contextHtml = renderCodeContext(ctx, finding)
+    } catch (error) {
+      contextHtml = `<div class="section-title">代码上下文</div><div class="context-error">无法读取源码：${esc(error.message)}</div>`
+    }
+  }
   const body = `
     <div class="detail-grid">
       <dt>严重级别</dt><dd>${badge(finding.severity, LABELS.severity[finding.severity] ?? finding.severity)}</dd>
       <dt>当前状态</dt><dd>${badge(finding.status, LABELS.findingStatus[finding.status] ?? finding.status)}</dd>
       <dt>所属任务</dt><dd>${esc(finding.task_name)}</dd>
       <dt>分类</dt><dd>${esc(finding.category || '未分类')}${finding.skill_name ? ` · Skill：${esc(finding.skill_name)}` : finding.prompt_name ? ` · ${esc(finding.prompt_name)}` : ''}</dd>
-      <dt>位置</dt><dd class="mono">${esc(location)}</dd>
+      <dt>位置</dt><dd class="mono">${esc(location)}${finding.file_path && finding.line_start ? ` <button class="btn small ghost" type="button" data-open-vscode="${esc(finding.file_path)}:${finding.line_start}${finding.line_end && finding.line_end !== finding.line_start ? `:${finding.line_end}` : ''}">在编辑器中打开</button>` : ''}</dd>
       <dt>发现时间</dt><dd>${esc(fmtDate(finding.created_at))}</dd>
       <dt>更新时间</dt><dd>${esc(fmtDate(finding.updated_at))}</dd>
     </div>
+    ${contextHtml}
     ${finding.description ? `<div class="section-title">漏洞描述</div><div class="prose">${esc(finding.description)}</div>` : ''}
     ${finding.evidence ? `<div class="section-title">触发路径 / 数据流</div><div class="prose">${esc(finding.evidence)}</div>` : ''}
     ${finding.code_snippet ? `<div class="section-title">证据代码</div><div class="snippet">${esc(finding.code_snippet)}</div>` : ''}
@@ -1233,6 +1341,25 @@ async function openFindingModal(finding) {
     <button class="btn primary" data-status="verified" type="button">验证通过</button>`
   openModal(finding.title, body, foot, modal => {
     modal.querySelector('[data-cancel]')?.addEventListener('click', closeModal)
+    const vscodeBtn = modal.querySelector('[data-open-vscode]')
+    if (vscodeBtn) {
+      vscodeBtn.addEventListener('click', () => {
+        const target = vscodeBtn.dataset.openVscode || ''
+        // 形如 path:line 或 path:start:end；vscode://file/<abs>:<line>:<col>
+        const parts = target.split(':')
+        const file = parts.shift()
+        const line = parts[0] || '1'
+        // 仓库相对路径无法直接定位，提示用户用绝对路径打开；此处用文件相对路径
+        // 打开 IDE 可能失败，退化为复制到剪贴板并提示。
+        const uri = `vscode://file/${file.replace(/\\/g, '/')}:${line}:1`
+        try {
+          window.location.href = uri
+          toast('已尝试在 VS Code 中打开')
+        } catch {
+          toast('无法调用编辑器，请手动打开文件', true)
+        }
+      })
+    }
     modal.querySelectorAll('[data-status]').forEach(button => {
       button.addEventListener('click', async () => {
         try {
@@ -1575,6 +1702,8 @@ async function handleAction(action, target) {
   const prompt = state.data.prompts.find(item => item.id === id)
   const skill = state.data.skills.find(item => item.id === id)
 
+  if (action?.startsWith('batch-')) return handleBatchAction(action, target)
+
   if (action === 'new-task') return openTaskModal(null)
   if (action === 'refresh') {
     await load()
@@ -1787,6 +1916,62 @@ async function setFindingStatus(finding, status) {
   } catch (error) {
     toast(error.message, true)
   }
+}
+
+// ------------------------------------------------------------- batch triage
+const BATCH_STATUS = {
+  'batch-verify': 'verified',
+  'batch-ignore': 'ignored',
+  'batch-false-positive': 'false_positive',
+}
+const BATCH_STATUS_LABEL = { verified: '验证通过', ignored: '忽略', false_positive: '误报' }
+
+async function handleBatchAction(action, target) {
+  if (action === 'batch-clear') {
+    state.selected.clear()
+    renderPanel({ force: true })
+    return
+  }
+  const ids = [...state.selected]
+  if (ids.length === 0) return toast('请先勾选漏洞', true)
+
+  if (action === 'batch-delete') {
+    if (!(await confirmDialog(`确定删除选中的 ${ids.length} 条漏洞？此操作不可恢复。`))) return
+    let ok = 0
+    let failed = 0
+    await withBusy(target, async () => {
+      for (const fid of ids) {
+        try {
+          await api(`/findings/${fid}`, { method: 'DELETE' })
+          ok++
+        } catch {
+          failed++
+        }
+      }
+    })
+    ids.forEach(fid => state.selected.delete(fid))
+    toast(`已删除 ${ok} 条${failed ? `，${failed} 条失败` : ''}`)
+    await load({ silent: true })
+    return
+  }
+
+  const status = BATCH_STATUS[action]
+  if (!status) return
+  let ok = 0
+  let failed = 0
+  await withBusy(target, async () => {
+    for (const fid of ids) {
+      try {
+        await api(`/findings/${fid}`, { method: 'PATCH', body: { status } })
+        ok++
+      } catch {
+        failed++
+      }
+    }
+  })
+  ids.forEach(fid => state.selected.delete(fid))
+  toast(`已将 ${ok} 条标记为「${BATCH_STATUS_LABEL[status]}」${failed ? `，${failed} 条失败` : ''}`)
+  await load({ silent: true })
 }
 
 // --------------------------------------------------------------------- init

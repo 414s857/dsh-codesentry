@@ -1,10 +1,10 @@
 import { createHash, randomUUID } from 'node:crypto'
-import { appendFileSync, mkdirSync, writeFileSync } from 'node:fs'
+import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { rescheduleAfterRun } from './schedule.js'
 import { findDshSkillMirror, invalidateDshSkills, syncSkillToDsh } from './dshskills.js'
 import { skillPromptContent } from './skillpack.js'
-import { buildShardWorkspaceInfo, planShards, planShardsAsync } from './sharding.js'
+import { buildShardWorkspaceInfo, isEntryFile, planShards, planShardsAsync } from './sharding.js'
 import { formatSignalsSection, scanRepositorySignals, scanRepositorySignalsAsync } from './scan.js'
 import { formatScaSection, scanDependencies, scanDependenciesAsync } from './sca.js'
 import { formatEvidenceProblems, normaliseRelativePath, verifyFindingEvidence } from './verify.js'
@@ -156,7 +156,10 @@ function eventFilePath(data) {
 function stripFileUrl(value) {
   if (/^file:\/\//i.test(value)) {
     try {
-      return decodeURIComponent(new URL(value).pathname)
+      const pathname = decodeURIComponent(new URL(value).pathname)
+      // On Windows a file:///C:/x URL yields pathname "/C:/x"; the leading slash
+      // before the drive letter must be dropped or path resolution breaks.
+      return /^\/[a-zA-Z]:[\\/]/.test(pathname) ? pathname.slice(1) : pathname
     } catch {
       return value.replace(/^file:\/\//i, '')
     }
@@ -195,13 +198,29 @@ export function matchReadFile(entry, rawPath, store) {
     if (Array.isArray(audited)) entry.auditedList = audited // cache for later calls
   }
   if (!Array.isArray(audited) || audited.length === 0) return null
-  const auditedSet = audited.map(file => normaliseRelativePath(file))
-  // Windows paths are case-insensitive and the agent may echo the drive letter
-  // in any casing, so also index lowercased copies and fall back to that when
-  // the exact-case lookup misses. On case-sensitive platforms this is a no-op
-  // (paths already match exactly), so it only recovers real Windows matches.
-  const auditedLower = new Map()
-  for (const file of auditedSet) auditedLower.set(file.toLowerCase(), file)
+  // Build the lookup Set + lowercase Map ONCE and cache on the entry, keyed by
+  // the `auditedList` array reference. `entry.auditedList` is replaced wholesale
+  // (never mutated in place), so a reference change means a rebuild is due. This
+  // keeps matchReadFile O(1) per read event instead of O(files) — critical on
+  // whole-repo single-session audits with thousands of files.
+  let lookup = entry.auditedLookup
+  if (!lookup || lookup.source !== audited) {
+    const set = new Set()
+    const lower = new Map()
+    // Windows paths are case-insensitive and the agent may echo the drive letter
+    // in any casing, so also index lowercased copies and fall back to that when
+    // the exact-case lookup misses. On case-sensitive platforms this is a no-op
+    // (paths already match exactly), so it only recovers real Windows matches.
+    for (const file of audited) {
+      const normalized = normaliseRelativePath(file)
+      set.add(normalized)
+      lower.set(normalized.toLowerCase(), normalized)
+    }
+    lookup = { source: audited, set, lower }
+    entry.auditedLookup = lookup
+  }
+  const auditedSet = lookup.set
+  const auditedLower = lookup.lower
   let relative = null
   try {
     const resolved = resolve(entry.task?.repo_path ?? '', value)
@@ -217,7 +236,7 @@ export function matchReadFile(entry, rawPath, store) {
     relative = normaliseRelativePath(value)
   }
   if (!relative) return null
-  if (auditedSet.includes(relative)) return relative
+  if (auditedSet.has(relative)) return relative
   // Case-insensitive fallback for Windows drive-letter / path casing drift.
   return auditedLower.get(relative.toLowerCase()) ?? null
 }
@@ -248,6 +267,16 @@ export class AuditRunner {
     this.readOnlyGuardDisposer = undefined
     /** sessionId -> runId */
     this.sessionRuns = new Map()
+    /**
+     * Bounded cache of file line-arrays for fingerprint anchors, keyed by
+     * absolute path. `submitFinding` used to `readFileSync` + split the whole
+     * file on every submission; during a read-only audit the same file is often
+     * the source of several findings, so we read it once and reuse. Capped so a
+     * pathological many-file run cannot grow it without bound (content is stable
+     * while auditing, so no mtime invalidation is needed).
+     */
+    this.lineAnchorCache = new Map()
+    this.lineAnchorCacheMax = 256
     // Paused runs left by a previous process stay resumable: the DSH host
     // persists the conversation, so the runner can re-attach to it later via
     // `resumeOrphan()` (agents.resume on the durable session_id) when the user
@@ -870,6 +899,7 @@ export class AuditRunner {
         // audited file list. Degradation mirrors the shard path — scan errors
         // cost the prompt its lead section, never the audit itself.
         let repoSignals = null
+        let repoSummary = null
         if (auditMode !== 'skill') {
           try {
             // Single-session audit covers the whole repository, so the static
@@ -881,6 +911,16 @@ export class AuditRunner {
               ? [...new Set((planned.shards ?? []).flatMap(shard => shard.files ?? []))]
               : []
             repoSignals = (await scanRepositorySignalsAsync(task.repo_path, fileList)).signals
+            // Structure summary (problem #A): file count, module sizes, entry
+            // files, tech stack — so the agent starts with an attack-surface
+            // map instead of blind glob exploration.
+            repoSummary = buildRepoSummary(planned, task.repo_path, scaScan?.manifests ?? [])
+            // Coverage台账: persist the planned file list on the run so reports
+            // can compute real audit coverage, and cache it on the entry so
+            // matchReadFile (sync, inside tool hooks) never re-walks the repo.
+            const entryNow = this.active.get(run.id)
+            if (entryNow) entryNow.auditedList = fileList
+            try { this.store.updateRun(run.id, { files: fileList }) } catch { /* ignore */ }
           } catch {
             repoSignals = null
           }
@@ -888,7 +928,7 @@ export class AuditRunner {
         const message = createUserMessage({
           content: [{
             type: 'text',
-            text: auditMode === 'skill' ? buildSkillAuditPrompt(task, skill, skillMirror) : buildAuditPrompt(task, selectedPrompts, repoSignals, scaScan),
+            text: auditMode === 'skill' ? buildSkillAuditPrompt(task, skill, skillMirror) : buildAuditPrompt(task, selectedPrompts, repoSignals, scaScan, repoSummary),
           }],
           source: { kind: 'user' },
         })
@@ -991,8 +1031,11 @@ export class AuditRunner {
    * Launch one slice of a sharded audit: its own agent session, its own working
    * memory (the slice file list) and its own read-file ledger.
    */
-  async launchShard(runId, task, plan, shardIndex, sessionEnv, { doneOverride } = {}) {
-    const shards = this.store.listShards(runId)
+  async launchShard(runId, task, plan, shardIndex, sessionEnv, { doneOverride, knownShards } = {}) {
+    // Callers that already listed the run's shards (e.g. the completion handler
+    // computing the completed count) pass them in to avoid a second identical
+    // query for the same run back-to-back.
+    const shards = knownShards ?? this.store.listShards(runId)
     const record = shards.find(shard => shard.index === shardIndex) ?? shards[shardIndex]
     if (!record) throw new Error(`切片 ${shardIndex + 1} 不存在，无法启动审计`)
 
@@ -1182,6 +1225,7 @@ export class AuditRunner {
       try {
         await this.launchShard(runId, entry.task, entry.plan, nextIndex, entry.sessionEnv, {
           doneOverride: completedCount,
+          knownShards: remaining,
         })
       } catch (error) {
         this.finish(runId, { error: String(error?.message ?? error) })
@@ -1673,7 +1717,10 @@ export class AuditRunner {
       error: null,
       promptNames: unitNames,
       donePrompts: [],
-      readFiles: new Set(),
+      // Seed the read ledger (and planned list) from the persisted run so a
+      // resumed audit keeps its coverage rather than starting from zero.
+      readFiles: new Set(Array.isArray(run.files_read) ? run.files_read : []),
+      auditedList: Array.isArray(run.files) && run.files.length ? run.files : undefined,
       auditMode,
       progress: {
         percent: Number.isFinite(baseProgress.percent) ? baseProgress.percent : 5,
@@ -1973,6 +2020,9 @@ export class AuditRunner {
         }
       }
       entry.progress.readFiles = entry.readFiles.size
+      // Persist the read ledger so reports can compute real audit coverage and
+      // the unread-file list even after the process restarts.
+      try { this.store.updateRun(runId, { files_read: [...entry.readFiles] }) } catch { /* ignore */ }
       // Issue #10: let the inferred coverage push the single-mode percent
       // forward even when the model never reports progress. Shard mode keeps
       // its slice-completion formula (done advances in onShardIdle).
@@ -2117,6 +2167,37 @@ export class AuditRunner {
     }
   }
 
+  /**
+   * Content anchor for finding fingerprints: a short hash of the vulnerable
+   * line's normalised text. Position-only fingerprints broke in two ways —
+   * a fix that shifts lines spawned a "new" finding while the old alert
+   * stayed, and the taskId inside the hash made SARIF cross-task dedup
+   * impossible. Anchoring on content keeps the fingerprint stable across
+   * line drift; falls back to the line number when the file cannot be read.
+   */
+  findingLineAnchor(repoPath, filePath, lineStart) {
+    const line = Number(lineStart)
+    if (!Number.isFinite(line) || line < 1) return ''
+    const absPath = join(repoPath, filePath)
+    let lines = this.lineAnchorCache.get(absPath)
+    if (!lines) {
+      try {
+        lines = readFileSync(absPath, 'utf8').split(/\r?\n/)
+      } catch {
+        return ''
+      }
+      // Simple bounded cache: evict the oldest insertion when full.
+      if (this.lineAnchorCache.size >= this.lineAnchorCacheMax) {
+        const oldestKey = this.lineAnchorCache.keys().next().value
+        if (oldestKey !== undefined) this.lineAnchorCache.delete(oldestKey)
+      }
+      this.lineAnchorCache.set(absPath, lines)
+    }
+    const target = lines[line - 1] ?? ''
+    const normalised = target.replace(/\s+/g, ' ').trim().toLowerCase()
+    return normalised ? createHash('sha256').update(normalised).digest('hex').slice(0, 12) : ''
+  }
+
   /** Store a finding submitted by the audit agent. */
   submitFinding(context, input) {
     const task = this.store.getTask(context.taskId)
@@ -2159,11 +2240,28 @@ export class AuditRunner {
         : undefined
     const promptId = skill ? null : prompt?.id ?? task.prompt_ids[0] ?? null
     const skillId = skill?.id ?? null
-    // Fingerprint is position+category based: wording drift in the title must
-    // not spawn a duplicate record, and re-reporting the same spot updates it.
+    // Fingerprint v2 — content-anchored and task-independent:
+    //   v2|file|line-content-hash|category|title-slug
+    // - line content (not the line number) survives line drift: a fix that
+    //   shifts code no longer spawns a duplicate finding.
+    // - no taskId: dedup stays per task via the UNIQUE(task_id, fingerprint)
+    //   index, while SARIF partialFingerprints become stable across tasks.
+    // - the title slug distinguishes two genuinely different findings that
+    //   share one line and one category (the old fingerprint silently
+    //   overwrote the first with the second — losing a real vulnerability).
+    //   Wording drift may occasionally create a visible duplicate instead;
+    //   a duplicate can be triaged, a silently overwritten finding cannot.
+    // v1 fingerprints in existing databases no longer match, so the next run
+    // on an old task re-inserts its findings once — a one-time migration cost.
     const category = input.category || prompt?.category || skill?.category || ''
+    const titleSlug = String(title)
+      .toLowerCase()
+      .replace(/[^a-z0-9\u4e00-\u9fa5]+/g, '-')
+      .replace(/^-+|-+$/g, '')
+      .slice(0, 48)
+    const lineAnchor = this.findingLineAnchor(task.repo_path, filePath, lineStart)
     const fingerprint = createHash('sha256')
-      .update(`${context.taskId}|${filePath}|${lineStart ?? ''}|${category}`)
+      .update(`v2|${filePath}|${lineAnchor || lineStart || ''}|${category}|${titleSlug}`)
       .digest('hex')
       .slice(0, 24)
     const result = this.store.addFinding(context.taskId, {
@@ -2208,7 +2306,7 @@ export class AuditRunner {
     let recorded = 0
     for (const vuln of vulns) {
       const fingerprint = createHash('sha256')
-        .update(`${taskId}|${vuln.file_path}|dep|${vuln.cve}|${vuln.package}`)
+        .update(`dep|${vuln.file_path}|${vuln.cve}|${vuln.package}`)
         .digest('hex')
         .slice(0, 24)
       try {
@@ -2338,6 +2436,11 @@ export class AuditRunner {
   finish(runId, { error, cancelled = false, paused = false } = {}) {
     const entry = this.active.get(runId)
     if (!entry) return
+    // Idempotency guard: a cancel and a natural completion can race across an
+    // await, both reaching finish for the same run. The first caller claims the
+    // entry; any later caller must not re-run the store writes / retain/log.
+    if (entry.finishing) return
+    entry.finishing = true
     this.active.delete(runId)
     this.clearRunTimers(entry)
 
@@ -2545,7 +2648,13 @@ export class AuditRunner {
         // Title is best-effort; keep the conversation even if renaming fails.
       }
     }
-    this.retained.push({ sessionId: entry.sessionId, handle: entry.handle })
+    // Dedupe by sessionId: the completion handler and the pause path can both
+    // call retainSession for the same session, which previously pushed the same
+    // handle twice and disposed it on eviction while the other copy was still
+    // referenced.
+    if (!this.retained.some(item => item.sessionId === entry.sessionId)) {
+      this.retained.push({ sessionId: entry.sessionId, handle: entry.handle })
+    }
     while (this.retained.length > this.maxRetained) {
       const oldest = this.retained.shift()
       try {
@@ -2623,6 +2732,7 @@ export class AuditRunner {
     }
     this.retained = []
     this.sessionRuns.clear()
+    if (this.lineAnchorCache) this.lineAnchorCache.clear()
     if (typeof this.readOnlyGuardDisposer === 'function') {
       try {
         this.readOnlyGuardDisposer()
@@ -2682,11 +2792,101 @@ function extractMessageText(message) {
   return typeof content === 'string' ? content.trim() : ''
 }
 
+/** Bounded sizes for the repo-structure section injected into the audit prompt. */
+const REPO_SUMMARY_MAX_MODULES = 25
+const REPO_SUMMARY_MAX_ROOT_FILES = 12
+const REPO_SUMMARY_MAX_ENTRY_FILES = 40
+
+/** Manifest filenames → ecosystem label, for a one-line tech-stack hint. */
+const MANIFEST_STACK_HINTS = [
+  ['package.json', 'Node.js (npm)'],
+  ['package-lock.json', 'Node.js (npm)'],
+  ['yarn.lock', 'Node.js (yarn)'],
+  ['pnpm-lock.yaml', 'Node.js (pnpm)'],
+  ['requirements.txt', 'Python (pip)'],
+  ['pyproject.toml', 'Python'],
+  ['Pipfile', 'Python (pipenv)'],
+  ['go.mod', 'Go'],
+  ['pom.xml', 'Java (Maven)'],
+  ['build.gradle', 'Java (Gradle)'],
+  ['composer.json', 'PHP (Composer)'],
+  ['Gemfile', 'Ruby'],
+  ['Cargo.toml', 'Rust'],
+]
+
+/**
+ * Distill the shard plan into the structure facts the single-session prompt
+ * opens with: total file count, truncation flag, top-level module sizes,
+ * entry/route files and the manifest tech stack. Without this the agent starts
+ * blind and burns its budget on glob-exploring the repository layout.
+ */
+export function buildRepoSummary(plan, repoPath = null, scaManifests = []) {
+  const files = [...new Set((plan?.shards ?? []).flatMap(shard => shard.files ?? []))]
+    .filter(file => typeof file === 'string' && file)
+  if (!files.length) return null
+  const modules = new Map()
+  const rootFiles = []
+  for (const file of files) {
+    const parts = file.split('/')
+    if (parts.length > 1) modules.set(parts[0], (modules.get(parts[0]) ?? 0) + 1)
+    else rootFiles.push(file)
+  }
+  const stacks = []
+  for (const [name, label] of MANIFEST_STACK_HINTS) {
+    if (scaManifests.includes(name) || (repoPath && existsSync(join(repoPath, name)))) {
+      const bare = label.replace(/\s*\([^)]*\)/, '')
+      if (!stacks.some(entry => entry === bare || entry.startsWith(`${bare} `))) stacks.push(label)
+    }
+  }
+  return {
+    totalFiles: plan?.totalFiles ?? files.length,
+    truncated: Boolean(plan?.truncated),
+    modules: [...modules.entries()].sort((left, right) => right[1] - left[1] || left[0].localeCompare(right[0])),
+    rootFiles: [...rootFiles].sort(),
+    entryFiles: files.filter(isEntryFile).sort((left, right) => left.localeCompare(right)).slice(0, REPO_SUMMARY_MAX_ENTRY_FILES),
+    stacks,
+  }
+}
+
+/** Render the repo summary as a prompt section. Empty summary renders nothing. */
+function formatRepoStructureSection(summary) {
+  if (!summary) return ''
+  const lines = [
+    '# 仓库结构概览',
+    '',
+    `- 可审计文件总数：${summary.totalFiles}${summary.truncated ? '（仓库过大，文件扫描被截断，实际数量更多）' : ''}`,
+  ]
+  if (summary.stacks.length) lines.push(`- 技术栈线索：${summary.stacks.join('、')}`)
+  if (summary.modules.length) {
+    const shown = summary.modules.slice(0, REPO_SUMMARY_MAX_MODULES)
+    lines.push('', '顶层模块（按文件数降序；审计时按模块推进，不要随机乱逛）：')
+    for (const [name, count] of shown) lines.push(`- ${name}/ —— ${count} 个文件`)
+    if (summary.modules.length > shown.length) {
+      lines.push(`- …另有 ${summary.modules.length - shown.length} 个顶层目录未列出`)
+    }
+  }
+  if (summary.rootFiles.length) {
+    const shown = summary.rootFiles.slice(0, REPO_SUMMARY_MAX_ROOT_FILES)
+    lines.push('', '根目录文件：')
+    for (const file of shown) lines.push(`- ${file}`)
+    if (summary.rootFiles.length > shown.length) {
+      lines.push(`- …另有 ${summary.rootFiles.length - shown.length} 个根目录文件未列出`)
+    }
+  }
+  if (summary.entryFiles.length) {
+    lines.push('', '入口/路由类文件（建议优先从这里建立攻击面地图，再沿调用链深入各模块）：')
+    for (const file of summary.entryFiles) lines.push(`- ${file}`)
+  }
+  lines.push('', '以上结构基于文件名与目录布局推导，可能不全；发现关键文件不在清单中时自行用工具查找，不要因清单缺失而跳过。')
+  return lines.join('\n')
+}
+
 /** Compose the single audit instruction sent to the new agent session. */
-export function buildAuditPrompt(task, prompts, signals = null, scaScan = null) {  const sections = prompts.map((prompt, index) => {
+export function buildAuditPrompt(task, prompts, signals = null, scaScan = null, repoSummary = null) {  const sections = prompts.map((prompt, index) => {
     const label = `${index + 1}. ${prompt.name}（分类：${prompt.category || '未分类'}，默认级别：${prompt.default_severity}）`
     return `### ${label}\n${prompt.content.trim()}`
   })
+  const repoSection = formatRepoStructureSection(repoSummary)
   const signalSection = signals?.length ? formatSignalsSection(signals) : ''
   const scaSection = formatScaSection(scaScan)
 
@@ -2696,7 +2896,7 @@ export function buildAuditPrompt(task, prompts, signals = null, scaScan = null) 
 - 任务名称：${task.name}
 - 审计目录：${task.repo_path}
 - 任务说明：${task.description || '（无）'}
-${scaSection ? `\n${scaSection}\n` : ''}
+${repoSection ? `\n${repoSection}\n` : ''}${scaSection ? `\n${scaSection}\n` : ''}
 ${signalSection ? `\n${signalSection}\n` : ''}
 # 审计范围约束
 - 只审计下面列出的漏洞类型。未列出的漏洞类型一律不审计、不报告。
@@ -2705,7 +2905,7 @@ ${signalSection ? `\n${signalSection}\n` : ''}
 - 只报告有明确代码证据的问题；不确定、无法定位到具体代码的猜测不要上报。
 
 # 任务拆分（可选，自行决定）
-本仓库整体交给你一个会话审计。你可以（但不强制）使用 \`subagent\` 或 \`workflow\` 工具把审计工作拆成若干子任务并行推进，例如按目录/模块拆分，或按漏洞类型拆分；整仓文件列表见下方静态线索。拆分与汇总完全由你决定，不需要预先切片。
+本仓库整体交给你一个会话审计。你可以（但不强制）使用 \`subagent\` 或 \`workflow\` 工具把审计工作拆成若干子任务并行推进，例如按上方结构概览中的模块拆分，或按漏洞类型拆分。拆分与汇总完全由你决定，不需要预先切片。
 - 若派发子智能体：每个子智能体同样必须遵守上面的只读约束（它们同样处于只读审计会话，写操作会被拒绝）。在子任务描述里把这条约束、审计目录、以及要审计的漏洞类型一并交代清楚。
 - 子智能体可以直接调用 \`code_audit_submit_finding\` 上报漏洞；也可以在完成后把结论回传给你，由你统一上报。任一方式都可以，不要重复上报同一条漏洞。
 - 全部审计完成后，由你（主会话）调用一次 \`code_audit_submit_summary\` 汇总。

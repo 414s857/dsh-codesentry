@@ -205,16 +205,28 @@ export function compareVersions(a, b) {
   return 0
 }
 
-/** Does `version` satisfy every clause in `range` (space-separated AND)? */
+/** Does `version` satisfy every clause in `range` (whitespace-separated AND)? */
 export function satisfiesRange(version, range) {
-  const clauses = String(range ?? '').trim().split(/\s+/).filter(Boolean)
-  if (!clauses.length) return false
-  for (const clause of clauses) {
-    const m = clause.match(/^(<=|>=|<|>|=)?\s*(.+)$/)
-    if (!m) continue
+  const text = String(range ?? '').trim()
+  if (!text) return false
+  // Tokenise into operator+version pairs, tolerating whitespace between the
+  // operator and the number (`< 4.17.21` and `<4.17.21` both parse). Anything
+  // left over that cannot be parsed fails closed — never silently skipped, which
+  // would let the AND reduce and match more versions than intended.
+  const clauseRe = /(<=|>=|<|>|=)?\s*v?([0-9][0-9A-Za-z.\-+]*)/y
+  let pos = 0
+  let matchedAny = false
+  while (pos < text.length) {
+    const rest = text.slice(pos)
+    const sep = rest.match(/^\s+/)
+    if (sep) { pos += sep[0].length; continue }
+    clauseRe.lastIndex = pos
+    const m = clauseRe.exec(text)
+    if (!m || m[0] === '') return false // malformed token → fail closed
+    pos = clauseRe.lastIndex
+    matchedAny = true
     const op = m[1] || '='
-    const target = m[2]
-    const cmp = compareVersions(version, target)
+    const cmp = compareVersions(version, m[2])
     const ok = op === '<' ? cmp < 0
       : op === '<=' ? cmp <= 0
         : op === '>' ? cmp > 0
@@ -222,7 +234,7 @@ export function satisfiesRange(version, range) {
             : cmp === 0
     if (!ok) return false
   }
-  return true
+  return matchedAny
 }
 
 /** Strip common npm range operators to the concrete base version. */
@@ -241,11 +253,11 @@ function normalizeManifestVersion(raw) {
 }
 
 /** Read a file, returning '' when missing/unreadable.
- *  `asyncReadOverride` (set only during `parseManifestsAsync`) lets the async
- *  loader's already-read contents be reused so parsing needs no second read. */
-let asyncReadOverride = null
-function readMaybe(file) {
-  if (asyncReadOverride && asyncReadOverride.has(file)) return asyncReadOverride.get(file)
+ *  `override` (a Map of already-read contents) lets the async loader reuse its
+ *  read so parsing needs no second read. Passed explicitly — never module state —
+ *  so concurrent async scans of different repos can never clobber each other. */
+function readMaybe(file, override) {
+  if (override && override.has(file)) return override.get(file)
   try {
     return readFileSync(file, 'utf8')
   } catch {
@@ -254,9 +266,9 @@ function readMaybe(file) {
 }
 
 /** Collect {package, version} pairs from a package-lock.json (v1/v2/v3). */
-function parsePackageLock(repoPath) {
+function parsePackageLock(repoPath, readOverride) {
   const deps = []
-  const text = readMaybe(join(repoPath, 'package-lock.json'))
+  const text = readMaybe(join(repoPath, 'package-lock.json'), readOverride)
   if (!text) return deps
   let data
   try {
@@ -290,9 +302,9 @@ function parsePackageLock(repoPath) {
 }
 
 /** Collect declared {package, version} from package.json (fallback when no lock). */
-function parsePackageJson(repoPath) {
+function parsePackageJson(repoPath, readOverride) {
   const deps = []
-  const text = readMaybe(join(repoPath, 'package.json'))
+  const text = readMaybe(join(repoPath, 'package.json'), readOverride)
   if (!text) return deps
   let data
   try {
@@ -312,9 +324,9 @@ function parsePackageJson(repoPath) {
 }
 
 /** Parse requirements.txt pins (name==version, name>=version, name). */
-function parseRequirements(repoPath) {
+function parseRequirements(repoPath, readOverride) {
   const deps = []
-  const text = readMaybe(join(repoPath, 'requirements.txt'))
+  const text = readMaybe(join(repoPath, 'requirements.txt'), readOverride)
   if (!text) return deps
   for (const rawLine of text.split(/\r?\n/)) {
     const line = rawLine.trim()
@@ -329,10 +341,35 @@ function parseRequirements(repoPath) {
   return dedupeDeps(deps)
 }
 
-/** Parse pom.xml <dependency> blocks (groupId/artifactId/version). */
-function parsePom(repoPath) {
+/**
+ * Parse pnpm-lock.yaml. pnpm keeps resolved versions under
+ * `packages:` (v6+) or `snapshots:` (v9) keyed by `/name@version` or
+ * `name@version`. We only need name+version pairs, so a small line scanner is
+ * enough and avoids a YAML dependency. Handles both `/pkg@1.2.3` and
+ * `/@scope/pkg@1.2.3(peer)(...)` keys.
+ */
+function parsePnpmLock(repoPath, readOverride) {
   const deps = []
-  const text = readMaybe(join(repoPath, 'pom.xml'))
+  const text = readMaybe(join(repoPath, 'pnpm-lock.yaml'), readOverride)
+  if (!text) return deps
+  for (const rawLine of text.split(/\r?\n/)) {
+    // Package entry keys look like: "  /lodash@4.17.21:" or "  lodash@4.17.21:".
+    const m = rawLine.match(/^\s{2,}(\/)?(@?[^:@\s/][^@\s/]*(?:\/[^@\s/]+)?)@([0-9][^\s:()]*)/)
+    if (!m) continue
+    let name = m[2]
+    // Strip a leading scope slash form leftover, e.g. "@/scope/name" → "@scope/name".
+    if (m[1] && name.startsWith('@')) name = name // already scoped like @scope/name
+    const version = m[3]
+    if (!name || !version) continue
+    deps.push({ package: name.replace(/^\//, ''), version: normalizeManifestVersion(version) || version, dev: false })
+  }
+  return dedupeDeps(deps)
+}
+
+/** Parse pom.xml <dependency> blocks (groupId/artifactId/version). */
+function parsePom(repoPath, readOverride) {
+  const deps = []
+  const text = readMaybe(join(repoPath, 'pom.xml'), readOverride)
   if (!text) return deps
   const blockRe = /<dependency>([\s\S]*?)<\/dependency>/gi
   let m
@@ -350,9 +387,9 @@ function parsePom(repoPath) {
 }
 
 /** Parse go.mod require blocks/lines. */
-function parseGoMod(repoPath) {
+function parseGoMod(repoPath, readOverride) {
   const deps = []
-  const text = readMaybe(join(repoPath, 'go.mod'))
+  const text = readMaybe(join(repoPath, 'go.mod'), readOverride)
   if (!text) return deps
   const lines = text.split(/\r?\n/)
   let inBlock = false
@@ -389,7 +426,7 @@ function dedupeDeps(deps) {
  * primary manifest at the root). Returns { deps: [{package,version,dev,manifest}],
  * manifests: [filenames found] }.
  */
-export function parseManifests(repoPath) {
+export function parseManifests(repoPath, readOverride) {
   const manifests = []
   const deps = []
   const push = (list, manifest) => {
@@ -397,12 +434,13 @@ export function parseManifests(repoPath) {
     for (const dep of list) deps.push({ ...dep, manifest })
   }
   for (const name of MANIFESTS) {
-    if (!existsSync(join(repoPath, name))) continue
-    if (name === 'package-lock.json') push(parsePackageLock(repoPath), name)
-    else if (name === 'package.json') push(parsePackageJson(repoPath), name)
-    else if (name === 'requirements.txt') push(parseRequirements(repoPath), name)
-    else if (name === 'pom.xml') push(parsePom(repoPath), name)
-    else if (name === 'go.mod') push(parseGoMod(repoPath), name)
+    if (readOverride ? !readOverride.has(join(repoPath, name)) : !existsSync(join(repoPath, name))) continue
+    if (name === 'package-lock.json') push(parsePackageLock(repoPath, readOverride), name)
+    else if (name === 'pnpm-lock.yaml') push(parsePnpmLock(repoPath, readOverride), name)
+    else if (name === 'package.json') push(parsePackageJson(repoPath, readOverride), name)
+    else if (name === 'requirements.txt') push(parseRequirements(repoPath, readOverride), name)
+    else if (name === 'pom.xml') push(parsePom(repoPath, readOverride), name)
+    else if (name === 'go.mod') push(parseGoMod(repoPath, readOverride), name)
   }
   // package-lock + package.json both list the same npm deps; dedupe globally by
   // package@version, keeping the first manifest that contributed it.
@@ -476,15 +514,9 @@ export async function parseManifestsAsync(repoPath) {
     // Yield between manifests so HTTP/session work interleaves with the scan.
     await new Promise(resolve => setImmediate(resolve))
   }
-  // The per-format parsers call `readMaybe`, which consults this override map
-  // first so the async loader's already-read contents are reused without a
-  // second synchronous read.
-  asyncReadOverride = texts
-  try {
-    return parseManifests(repoPath)
-  } finally {
-    asyncReadOverride = null
-  }
+  // Pass the already-read contents explicitly into the parsers (no module
+  // global), so concurrent async scans of different repos never interfere.
+  return parseManifests(repoPath, texts)
 }
 
 /**

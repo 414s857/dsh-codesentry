@@ -120,6 +120,22 @@ const RULES = [
 /** Test/doc file shapes whose hits are almost always noise. */
 const LOW_SIGNAL_PATH = /(?:^|\/)(?:test|tests|__tests__|spec|specs|mock|fixtures?|examples?|demos?|docs?)\/|\.test\.|\.spec\.|-test\.|_test\./i
 
+/** Severity ranking used when trimming the collected signals. */
+const SEVERITY_ORDER = { critical: 0, high: 1, medium: 2, low: 3, info: 4 }
+
+/**
+ * Order signals for prompt embedding: worst severity first, then by location.
+ * Trimming must happen AFTER this sort — collecting in path order and breaking
+ * early let the first alphabetical files eat the whole budget and silently
+ * dropped critical hits from later files.
+ */
+function rankSignals(signals) {
+  return [...signals].sort((a, b) =>
+    (SEVERITY_ORDER[a.severity] ?? 9) - (SEVERITY_ORDER[b.severity] ?? 9)
+    || a.filePath.localeCompare(b.filePath)
+    || a.line - b.line)
+}
+
 function scanFileForSignals(filePath, content) {
   const signals = []
   const isLowSignalPath = LOW_SIGNAL_PATH.test(filePath)
@@ -162,7 +178,6 @@ export function scanRepositorySignals(repoPath, files) {
     ? files.map(f => (typeof f === 'string' ? f : f?.path)).filter(Boolean)
     : []
   for (const relPath of pathList) {
-    if (signals.length >= MAX_TOTAL_SIGNALS) break
     const cleanPath = String(relPath).replaceAll('\\', '/')
     let content
     try {
@@ -173,11 +188,12 @@ export function scanRepositorySignals(repoPath, files) {
     const fileSignals = scanFileForSignals(cleanPath, content)
     if (fileSignals.length) {
       byFile.set(cleanPath, fileSignals.length)
-      const room = MAX_TOTAL_SIGNALS - signals.length
-      signals.push(...fileSignals.slice(0, room))
+      signals.push(...fileSignals)
     }
   }
-  return { signals, byFile }
+  // Cap only after collecting everything: severity-first so the trimmed set
+  // keeps the worst leads regardless of which directory they sit in.
+  return { signals: rankSignals(signals).slice(0, MAX_TOTAL_SIGNALS), byFile }
 }
 
 /**
@@ -194,7 +210,6 @@ export async function scanRepositorySignalsAsync(repoPath, files) {
     : []
   let sinceYield = 0
   for (const relPath of pathList) {
-    if (signals.length >= MAX_TOTAL_SIGNALS) break
     // Yield every 32 files so a big shard's scan interleaves with HTTP/session work.
     if (++sinceYield >= 32) {
       sinceYield = 0
@@ -210,11 +225,11 @@ export async function scanRepositorySignalsAsync(repoPath, files) {
     const fileSignals = scanFileForSignals(cleanPath, content)
     if (fileSignals.length) {
       byFile.set(cleanPath, fileSignals.length)
-      const room = MAX_TOTAL_SIGNALS - signals.length
-      signals.push(...fileSignals.slice(0, room))
+      signals.push(...fileSignals)
     }
   }
-  return { signals, byFile }
+  // Cap only after collecting everything (see the sync twin's note).
+  return { signals: rankSignals(signals).slice(0, MAX_TOTAL_SIGNALS), byFile }
 }
 
 /**

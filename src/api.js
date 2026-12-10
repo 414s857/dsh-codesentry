@@ -570,6 +570,38 @@ async function handleFindings(req, res, segments, context) {
     sendJson(res, 200, { finding })
     return
   }
+  if (method === 'GET' && segments.length === 3 && segments[2] === 'context') {
+    const finding = store.getFinding(id)
+    if (!finding) throw httpError(404, '漏洞记录不存在')
+    const task = finding.task_id ? store.getTask(finding.task_id) : null
+    if (!task) throw httpError(404, '漏洞所属任务不存在')
+    const repoRoot = resolve(task.repo_path)
+    const rel = String(finding.file_path ?? '').trim()
+    if (!rel) throw httpError(400, '该漏洞没有关联文件，无法读取上下文')
+    const abs = resolve(repoRoot, rel)
+    if (abs !== repoRoot && !abs.startsWith(repoRoot + sep)) throw httpError(403, '文件路径超出任务仓库范围')
+    if (!existsSync(abs)) throw httpError(404, '源文件不存在（可能已移动或删除）')
+    const stat = statSync(abs)
+    if (!stat.isFile() || stat.size > 2 * 1024 * 1024) throw httpError(400, '文件过大或不是普通文件，无法读取上下文')
+    const PAD = 15
+    const raw = readFileSync(abs, 'utf8')
+    const all = raw.split(/\r?\n/)
+    const center = Number.isFinite(finding.line_start) && finding.line_start > 0 ? finding.line_start : 1
+    const start = Math.max(1, center - PAD)
+    const end = Math.min(all.length, center + PAD)
+    const lines = []
+    for (let n = start; n <= end; n++) lines.push({ line: n, text: all[n - 1] ?? '' })
+    sendJson(res, 200, {
+      file: rel,
+      start,
+      end,
+      total: all.length,
+      highlightStart: finding.line_start || null,
+      highlightEnd: finding.line_end || finding.line_start || null,
+      lines,
+    })
+    return
+  }
   if (method === 'PATCH' && segments.length === 2) {
     const body = await readJsonBody(req)
     if (body.status !== undefined && !FINDING_STATUSES.includes(body.status)) {
