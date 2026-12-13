@@ -1,5 +1,6 @@
 import { mkdirSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
+import { getPreset, resolvePresetIds } from './presets.js'
 import { buildTaskReport } from './report.js'
 import { createTask } from './service.js'
 import { FINDING_STATUSES, REVIEW_STATUSES, SEVERITIES } from './util.js'
@@ -91,7 +92,12 @@ export async function registerAuditTools(ctx, { store, runner, dataDir, log = ()
       prompt_names: {
         type: 'array',
         items: { type: 'string' },
-        description: 'audit_mode 为 prompts 时要启用的漏洞审计提示词名称列表；省略则审计全部启用的提示词',
+        description: 'audit_mode 为 prompts 时要启用的漏洞审计提示词名称列表；省略则按 prompt_preset（默认全量）选择',
+      },
+      prompt_preset: {
+        type: 'string',
+        enum: ['quick', 'standard', 'full'],
+        description: '提示词档位：quick 快审 12 类高危、standard 标准 24 类、full 全量（不含 3 类需运行时判断的）。指定 prompt_names 时以 prompt_names 为准',
       },
       schedule_type: {
         type: 'string',
@@ -115,13 +121,17 @@ export async function registerAuditTools(ctx, { store, runner, dataDir, log = ()
         skillId = skill.id
       } else {
         const allPrompts = store.listPrompts()
-        promptIds = args.prompt_names?.length
-          ? args.prompt_names.map(name => {
-              const prompt = allPrompts.find(item => item.name === name)
-              if (!prompt) throw new Error(`提示词不存在：${name}`)
-              return prompt.id
-            })
-          : allPrompts.filter(prompt => prompt.enabled).map(prompt => prompt.id)
+        if (args.prompt_names?.length) {
+          promptIds = args.prompt_names.map(name => {
+            const prompt = allPrompts.find(item => item.name === name)
+            if (!prompt) throw new Error(`提示词不存在：${name}`)
+            return prompt.id
+          })
+        } else {
+          const preset = getPreset(String(args.prompt_preset ?? 'full'))
+          if (!preset) throw new Error(`未知的提示词档位：${args.prompt_preset}`)
+          promptIds = resolvePresetIds(preset, allPrompts)
+        }
       }
       const task = createTask(store, {
         name: args.name,

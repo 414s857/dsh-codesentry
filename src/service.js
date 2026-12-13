@@ -1,5 +1,6 @@
 import { existsSync, statSync } from 'node:fs'
 import { isAbsolute, resolve } from 'node:path'
+import { getPreset, presetSummaries, resolvePresetIds } from './presets.js'
 import { applySchedule } from './schedule.js'
 import { SEVERITIES, normaliseSeverity } from './util.js'
 
@@ -48,7 +49,17 @@ function validateTaskFields(store, input, current) {
     if (!skill.enabled) throw inputError(`审计 Skill 已禁用：${skill.name}`)
     skillId = skill.id
   } else {
-    const rawPromptIds = Array.isArray(input.prompt_ids) ? input.prompt_ids : current.prompt_ids ?? []
+    // A preset is a shorthand for a curated id list; it wins over prompt_ids
+    // because the form sends the preset id when the operator clicked a tier.
+    // Names are resolved against the live prompt table, so a renamed or
+    // deleted prompt silently drops out instead of failing the request.
+    const preset = input.prompt_preset ? getPreset(String(input.prompt_preset)) : null
+    if (input.prompt_preset && !preset) throw inputError(`未知的提示词预设：${input.prompt_preset}`)
+    const rawPromptIds = preset
+      ? resolvePresetIds(preset, store.listPrompts())
+      : Array.isArray(input.prompt_ids)
+        ? input.prompt_ids
+        : current.prompt_ids ?? []
     promptIds = [...new Set(rawPromptIds.map(String))]
     for (const promptId of promptIds) {
       const prompt = store.getPrompt(promptId)
@@ -196,6 +207,7 @@ export function buildState(store, { dataDir, maxConcurrentRuns } = {}) {
       defaultModel: '',
     }),
     severities: SEVERITIES,
+    promptPresets: presetSummaries(prompts),
   }
 }
 

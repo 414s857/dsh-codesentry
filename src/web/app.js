@@ -105,7 +105,13 @@ function progressHtml(run) {
   if (progress.lastTool) parts.push(`最近工具 ${progress.lastTool}`)
   // Issue #10: file-coverage is auto-inferred from read tool calls; show it
   // whenever the ledger has data (shard runs also see it via shard strips).
-  if (progress.readFiles) parts.push(`已读 ${progress.readFiles} 文件`)
+  const coverageTotal = Number.isFinite(progress.coverageTotal) ? progress.coverageTotal : null
+  const coverageRead = Number.isFinite(progress.coverageRead) ? progress.coverageRead : null
+  if (coverageTotal && coverageRead !== null) {
+    parts.push(`覆盖 ${coverageRead}/${coverageTotal} 文件（${progress.coveragePct ?? Math.round((coverageRead / coverageTotal) * 100)}%）`)
+  } else if (progress.readFiles) {
+    parts.push(`已读 ${progress.readFiles} 文件`)
+  }
   if (progress.findings) parts.push(`${progress.findings} 个漏洞`)
   if (running) {
     const elapsed = runElapsed(run)
@@ -1096,9 +1102,13 @@ async function openTaskModal(task) {
       .map(skill => `<option value="${skill.id}" ${skill.id === currentSkillId ? 'selected' : ''}>${esc(skill.name)}</option>`),
   ].join('')
   const enabledPrompts = prompts.filter(prompt => prompt.enabled)
+  const presetNames = (state.data.promptPresets ?? []).filter(preset => (preset.names ?? []).length > 0)
+  const presetButtons = presetNames.length === 0
+    ? ''
+    : `<div class="btn-group preset-row">${presetNames.map(preset => `<button class="btn small ghost" type="button" data-prompt-preset="${esc(preset.id)}" title="${esc(preset.description)}">${esc(preset.name)}</button>`).join('')}</div>`
   const promptList = enabledPrompts.length === 0
     ? '<div class="path">暂无启用的提示词，请先在「审计提示词」中启用或创建。</div>'
-    : enabledPrompts.map(prompt => `<label class="prompt-item ${selected.has(prompt.id) ? 'selected' : ''}" data-prompt-id="${prompt.id}">
+    : enabledPrompts.map(prompt => `<label class="prompt-item ${selected.has(prompt.id) ? 'selected' : ''}" data-prompt-id="${prompt.id}" data-prompt-name="${esc(prompt.name)}">
         <input type="checkbox" value="${prompt.id}" ${selected.has(prompt.id) ? 'checked' : ''}>
         <span><span class="name">${esc(prompt.name)}</span><br><span class="meta">${esc(prompt.category || '未分类')} · ${esc(LABELS.severity[prompt.default_severity] ?? prompt.default_severity)}</span></span>
       </label>`).join('')
@@ -1151,7 +1161,9 @@ async function openTaskModal(task) {
             <button class="btn small ghost" type="button" data-prompt-none>取消全选</button>
           </div>
         </div>
+        ${presetButtons ? `<div class="hint">按档位一键勾选（可再手动增减）：</div>${presetButtons}` : ''}
         <div class="prompt-list">${promptList}</div>
+        <div class="hint" id="task-prompt-count"></div>
       </div>
       <div class="field full" data-mode-panel="skill" ${auditMode === 'prompts' ? 'hidden' : ''}>
         <label>审计 Skill *</label>
@@ -1195,7 +1207,7 @@ async function openTaskModal(task) {
       // visited: there are several (scope selector, prompt list), and querying
       // just the first one silently left the prompt checkboxes enabled.
       modal.querySelectorAll('[data-mode-panel="prompts"]').forEach(panel => {
-        panel.querySelectorAll('input, select').forEach(input => {
+        panel.querySelectorAll('input, select, button').forEach(input => {
           input.disabled = mode === 'skill'
         })
       })
@@ -1209,6 +1221,7 @@ async function openTaskModal(task) {
         const input = item.querySelector('input')
         if (event.target.tagName !== 'INPUT') input.checked = !input.checked
         item.classList.toggle('selected', input.checked)
+        syncPromptCount()
       })
     })
     const setAllPrompts = checked => {
@@ -1216,9 +1229,43 @@ async function openTaskModal(task) {
         item.querySelector('input').checked = checked
         item.classList.toggle('selected', checked)
       })
+      syncPromptCount()
     }
+    // Live count + which tier the current selection equals. 42 checkboxes with
+    // no running total is how a task ends up auditing 3 classes and calling it
+    // a full sweep.
+    const promptCountNode = modal.querySelector('#task-prompt-count')
+    const syncPromptCount = () => {
+      const total = modal.querySelectorAll('.prompt-item').length
+      const checked = modal.querySelectorAll('.prompt-item input:checked').length
+      if (!promptCountNode) return
+      const tier = presetNames.find(preset => (preset.names ?? []).length === checked
+        && preset.names.every(name => {
+          const item = [...modal.querySelectorAll('.prompt-item')].find(node => node.dataset.promptName === name)
+          return !item || item.querySelector('input').checked
+        }))
+      promptCountNode.textContent = `已选 ${checked} / ${total} 类${tier ? `（${tier.name}）` : ''}`
+    }
+    modal.querySelectorAll('.prompt-item').forEach(item => {
+      item.querySelector('input').addEventListener('change', syncPromptCount)
+    })
+    modal.querySelectorAll('[data-prompt-preset]').forEach(button => {
+      button.addEventListener('click', () => {
+        const preset = presetNames.find(entry => entry.id === button.dataset.promptPreset)
+        if (!preset) return
+        const names = new Set(preset.names ?? [])
+        modal.querySelectorAll('.prompt-item').forEach(item => {
+          const checked = names.has(item.dataset.promptName ?? '')
+          item.querySelector('input').checked = checked
+          item.classList.toggle('selected', checked)
+        })
+        syncPromptCount()
+        toast(`已按「${preset.name}」勾选 ${names.size} 类`)
+      })
+    })
     modal.querySelector('[data-prompt-all]')?.addEventListener('click', () => setAllPrompts(true))
     modal.querySelector('[data-prompt-none]')?.addEventListener('click', () => setAllPrompts(false))
+    syncPromptCount()
 
     const repoInput = form.querySelector('[name="repo_path"]')
     const providerSelect = form.querySelector('#task-provider')

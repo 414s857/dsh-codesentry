@@ -63,6 +63,15 @@ const AGENT_STOP_SETTLE_MS = 5_000
  * already confirmed, then summarise) before the run is closed for good.
  */
 const STOP_GRACE_MS = 60_000
+/**
+ * Read-coverage below this share marks a completed run as partial. The audit
+ * agent decides how deep to go, so a low number is not a failure — but a run
+ * that never opened most of the files it was handed must not read as a clean
+ * "审计完成", or the gaps stay invisible until someone reads the report.
+ */
+const COVERAGE_WARN_PCT = 60
+/** Files listed in the partial-coverage note (the report has the full list). */
+const COVERAGE_NOTE_FILES = 6
 
 /** Human labels for the statuses a finished run can carry. */
 const RUN_STATUS_TEXT = {
@@ -272,6 +281,56 @@ export function matchReadFile(entry, rawPath, store) {
   if (auditedSet.has(relative)) return relative
   // Case-insensitive fallback for Windows drive-letter / path casing drift.
   return auditedLower.get(relative.toLowerCase()) ?? null
+}
+
+/**
+ * Read coverage of the audit scope, computed from the inferred read ledger.
+ *
+ * The agent is never forced to open every file, so this is reported, not
+ * enforced: it goes into the run's progress and — when the run is about to be
+ * recorded as "完成" — into the summary line, so an audit that skipped half the
+ * repository cannot pass for a clean sweep. Returns null when there is nothing
+ * to divide (no audit list, or no read ledger to trust).
+ */
+export function coverageSummary(entry) {
+  const audited = Array.isArray(entry?.auditedList) ? entry.auditedList : []
+  const total = audited.length
+  if (total === 0) return null
+  const readFiles = entry?.readFiles instanceof Set ? entry.readFiles : null
+  if (!readFiles) return null
+  const scope = new Set()
+  for (const file of audited) {
+    const normalized = normaliseRelativePath(file)
+    if (normalized) scope.add(normalized)
+  }
+  if (scope.size === 0) return null
+  // Normalise the ledger too: the agent may echo a Windows path with
+  // backslashes, and comparing raw strings would count a read file as unread.
+  const readSet = new Set()
+  for (const file of readFiles) {
+    const normalized = normaliseRelativePath(file)
+    if (normalized) readSet.add(normalized)
+  }
+  const read = [...scope].filter(file => readSet.has(file))
+  const pct = Math.min(100, Math.round((read.length / scope.size) * 100))
+  const unread = [...scope].filter(file => !readSet.has(file)).sort()
+  return {
+    total: scope.size,
+    read: read.length,
+    pct,
+    low: pct < COVERAGE_WARN_PCT,
+    unreadCount: unread.length,
+    unreadSample: unread.slice(0, COVERAGE_NOTE_FILES),
+  }
+}
+
+/** One-line coverage note appended to a completed run's summary. */
+function coverageNote(coverage) {
+  if (!coverage || !coverage.low) return ''
+  const sample = coverage.unreadSample.length
+    ? `，例如 ${coverage.unreadSample.join('、')}${coverage.unreadCount > coverage.unreadSample.length ? ' 等' : ''}`
+    : ''
+  return `（覆盖率提示：本次只读过 ${coverage.read}/${coverage.total} 个审计范围内文件，约 ${coverage.pct}%；未读 ${coverage.unreadCount} 个${sample}。结论仅覆盖已读部分，如需完整覆盖可再跑一轮全量或增量审计。）`
 }
 
 /** Drives audit runs by creating isolated DSH agent sessions. */
@@ -2810,6 +2869,10 @@ export class AuditRunner {
     if (!run) return
     const findingsCount = this.store.countFindingsForRun(runId)
     const failure = error ?? entry.error
+    // Read coverage is reported, never enforced: the agent decides how deep to
+    // go. It is recorded on the run and folded into the completion line so a
+    // run that opened a fraction of its scope cannot pass for a clean sweep.
+    const coverage = coverageSummary(entry)
     const status = paused
       ? 'paused'
       : cancelled || entry.cancelRequested
@@ -2839,12 +2902,19 @@ export class AuditRunner {
         note
           ?? (status === 'paused'
             ? '已暂停，点击「继续」可从中断点继续审计'
-            : failure || (status === 'cancelled' ? '运行已取消' : '审计完成')),
-        300,
+            : failure || (status === 'cancelled' ? '运行已取消' : `审计完成${coverageNote(coverage)}`)),
+        600,
       ),
       // Issue #10: the durable coverage number comes from the inferred ledger
       // (single) or the reconciled slice ledgers (shard), never from notes.
       readFiles: entry.readFiles instanceof Set ? entry.readFiles.size : entry.progress.readFiles ?? 0,
+      // Read coverage of the audit scope. Structured (not only prose) so the
+      // report and the UI can show "read 12/40" instead of a vague "完成".
+      coveragePct: coverage?.pct ?? null,
+      coverageRead: coverage?.read ?? null,
+      coverageTotal: coverage?.total ?? null,
+      coverageLow: coverage ? coverage.low : null,
+      unreadFiles: coverage?.unreadSample ?? [],
       updatedAt: nowIso(),
     }
 
@@ -2877,7 +2947,10 @@ export class AuditRunner {
       status,
       finished_at: paused ? null : nowIso(),
       findings_count: findingsCount,
-      summary: clip(entry.summary || entry.assistantText, 4000),
+      // The coverage caveat rides along with the summary as well as the note:
+      // the report renders the summary, and a "全部完成" summary with no
+      // caveat is exactly the reading this is meant to prevent.
+      summary: clip(`${entry.summary || entry.assistantText || ''}${status === 'completed' ? coverageNote(coverage) : ''}`, 4000),
       error: failure ? clip(failure, 1000) : null,
       progress,
     })
@@ -3389,6 +3462,55 @@ function formatRepoStructureSection(summary) {
   return lines.join('\n')
 }
 
+/**
+ * Concrete split scaffolding for the agent's "拆分（可选）" section.
+ *
+ * The prompt used to say "you may split by module" and leave it at that, which
+ * in practice means a single session grinding through everything until it hits
+ * the token ceiling. This renders the actual module list it already received as
+ * ready-to-paste subagent tasks — one per top-level module, each carrying the
+ * read-only constraint, the repo path and the vulnerability types — so the agent
+ * can fan out in one step instead of inventing its own division of labour.
+ *
+ * It stays a suggestion: nothing enforces the split, and a module small enough
+ * to read in one go is explicitly marked as "自己读即可".
+ */
+function formatSplitScaffold(summary, task, prompts) {
+  if (!summary || !Array.isArray(summary.modules) || summary.modules.length === 0) return ''
+  const names = (prompts ?? []).map(prompt => prompt.name).filter(Boolean)
+  const typeList = names.length ? names.join('、') : '（本次启用的漏洞类型）'
+  const shown = summary.modules.slice(0, REPO_SUMMARY_MAX_MODULES)
+  const lines = [
+    '# 任务拆分脚手架（可选，但推荐照此执行）',
+    '',
+    `本仓库共 ${summary.totalFiles} 个可审计文件、${summary.modules.length} 个顶层模块。建议按模块拆分，每个子智能体只负责一个模块，最后由你汇总。可直接把下面每段作为 \`subagent\` 的 prompt 发出：`,
+    '',
+    '```text',
+    `你在做只读代码安全审计，审计目录：${task.repo_path}，本次只负责模块：<模块名>。`,
+    `只读约束：禁止修改/创建/删除任何文件，禁止安装依赖、构建、测试、运行仓库代码，禁止 git 写操作；你的唯一写入通道是 code_audit_* 工具。`,
+    `审计类型：${typeList}。`,
+    '先列出该模块的入口文件与外部输入点，再沿数据流确认每个可疑点是否可达；只上报有明确代码证据的问题，路径用相对审计目录的相对路径。',
+    '完成后用一段话回报：审计了哪些文件、确认了哪些漏洞（标题+文件+行号）、哪些点看了但判定不是漏洞。',
+    '```',
+    '',
+    '按模块派发（文件数越多的模块越值得单独派一个子智能体）：',
+  ]
+  for (const [name, count] of shown) {
+    lines.push(`- ${name}/ —— ${count} 个文件${count <= 20 ? '（规模不大，你也可以自己读完，不必拆分）' : ''}`)
+  }
+  if (summary.modules.length > shown.length) {
+    lines.push(`- …另有 ${summary.modules.length - shown.length} 个顶层目录未列出，可按同样的模板补上`)
+  }
+  lines.push(
+    '',
+    '注意事项：',
+    '- 同一文件可能被多个类型命中，子智能体之间不要重复上报同一条漏洞；上报前先查「历史审计结论」里是否已有相同文件+相同问题的记录。',
+    '- 子智能体必须自己调用 `code_audit_submit_finding`（或把结论回传给你由你上报），两种方式选一种并保持一致。',
+    '- 全部模块收齐后由你（主会话）调用一次 `code_audit_submit_summary`，并在总结里说明哪些模块已覆盖、哪些没覆盖。',
+  )
+  return lines.join('\n')
+}
+
 /** Compose the single audit instruction sent to the new agent session. */
 export function buildAuditPrompt(task, prompts, signals = null, scaScan = null, repoSummary = null, extras = {}) {
   const sections = prompts.map((prompt, index) => {
@@ -3402,6 +3524,10 @@ export function buildAuditPrompt(task, prompts, signals = null, scaScan = null, 
   // should do, so they sit right after the task facts and before the rules.
   const historySection = formatHistorySection(extras.history)
   const scopeSection = formatScopeSection(extras.scope)
+  // A concrete split scaffold beats the generic "you may split" paragraph: it
+  // is rendered from the module list the agent already has, so fanning out is
+  // one copy-paste instead of an improvised plan.
+  const splitSection = formatSplitScaffold(repoSummary, task, prompts)
 
   return `你是一名资深代码安全审计工程师，正在执行一个自动化的代码审计任务。
 
@@ -3422,6 +3548,7 @@ ${signalSection ? `\n${signalSection}\n` : ''}
 - 若派发子智能体：每个子智能体同样必须遵守上面的只读约束（它们同样处于只读审计会话，写操作会被拒绝）。在子任务描述里把这条约束、审计目录、以及要审计的漏洞类型一并交代清楚。
 - 子智能体可以直接调用 \`code_audit_submit_finding\` 上报漏洞；也可以在完成后把结论回传给你，由你统一上报。任一方式都可以，不要重复上报同一条漏洞。
 - 全部审计完成后，由你（主会话）调用一次 \`code_audit_submit_summary\` 汇总。
+${splitSection ? `\n${splitSection}\n` : ''}
 
 # 本次启用的漏洞审计提示词
 ${sections.join('\n\n')}
@@ -3431,6 +3558,7 @@ ${sections.join('\n\n')}
 - 开始审计某个类型前，调用工具 \`code_audit_report_progress\`，参数 prompt_name 为该类型名称，status 为 started。prompt_name 必须与类型名称完全一致（插件按名称精确匹配计入完成度，模糊或简称不计）。
 - 完成该类型（无论是否发现问题）后再次调用，status 为 done，note 用一句话说明结果，例如"已检查 12 个文件，未发现符合条件的问题"。
 - 即使忘记上报进度也不会影响统计：插件会从你的文件读取行为自动统计覆盖率，但请按要求上报，让用户看到准确的阶段说明。
+- 覆盖率会被如实记录：插件统计你实际读过的文件占审计范围的比例，运行结束时会写进进度与总结。只翻了小半个仓库就收尾，报告里会点名未读文件——所以请把范围内的文件真正打开看过，而不是只按文件名猜。
 - 全部类型完成后调用 \`code_audit_submit_summary\`。
 
 # 上报方式（必须遵守）
@@ -3526,6 +3654,7 @@ ${sections.join('\n\n')}
 - 开始审计某个类型前，调用工具 \`code_audit_report_progress\`，参数 prompt_name 为该类型名称，status 为 started。prompt_name 必须与类型名称完全一致（插件按名称精确匹配计入完成度，模糊或简称不计）。
 - 完成该类型（无论是否发现问题）后再次调用，status 为 done，note 用一句话说明结果，例如"已检查 12 个文件，未发现符合条件的问题"。
 - 即使忘记上报进度也不会影响统计：插件会从你的文件读取行为自动统计覆盖率，但请按要求上报，让用户看到准确的阶段说明。
+- 覆盖率会被如实记录：插件统计你实际读过的文件占审计范围的比例，运行结束时会写进进度与总结。只翻了小半个仓库就收尾，报告里会点名未读文件——所以请把范围内的文件真正打开看过，而不是只按文件名猜。
 - 全部类型完成后调用 \`code_audit_submit_summary\`。
 
 # 上报方式（必须遵守）

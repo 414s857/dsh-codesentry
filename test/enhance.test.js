@@ -158,6 +158,68 @@ test('signal section renders a table and respects the cap note', () => {
   assert.match(section, /\| 1 \| high \| a\.js:1 \|/)
 })
 
+test('a sink next to a request read is labelled and ranked first', () => {
+  const root = makeRepo({
+    'api.js': [
+      'export function handler(req, res) {',
+      '  const id = req.query.id',
+      '  return db.query(`SELECT * FROM t WHERE id = ${id}`)',
+      '}',
+    ].join('\n'),
+  })
+  try {
+    const { signals } = scanRepositorySignals(root, ['api.js'])
+    assert.ok(signals.length > 0)
+    assert.ok(signals.some(signal => signal.nearInput), 'the sink sits next to req.query')
+    const section = formatSignalsSection(signals)
+    assert.match(section, /邻近取参/)
+    // The near-input sink must outrank an identical sink far from any input read.
+    const ranked = formatSignalsSection([
+      { ruleId: 'x', name: 'n', severity: 'high', filePath: 'b.js', line: 500, excerpt: 'x', hint: 'h', lowConfidence: false, nearInput: false },
+      { ruleId: 'x', name: 'n', severity: 'high', filePath: 'a.js', line: 10, excerpt: 'y', hint: 'h', lowConfidence: false, nearInput: true },
+    ])
+    assert.ok(ranked.indexOf('a.js:10') < ranked.indexOf('b.js:500'))
+  } finally {
+    cleanup(root)
+  }
+})
+
+test('a sink in a file with no request read is not labelled near-input', () => {
+  const root = makeRepo({
+    'util.js': 'export const double = value => value * 2\nexport const sql = `SELECT * FROM t WHERE a = ${double(1)}`\n',
+  })
+  try {
+    const { signals } = scanRepositorySignals(root, ['util.js'])
+    assert.ok(signals.every(signal => !signal.nearInput))
+  } finally {
+    cleanup(root)
+  }
+})
+
+test('a hint containing a pipe does not break the table', () => {
+  const section = formatSignalsSection([
+    { ruleId: 'x', name: 'n', severity: 'high', filePath: 'a.js', line: 1, excerpt: 'x', hint: 'a | b', lowConfidence: false, nearInput: false },
+  ])
+  assert.ok(section.includes('a \\| b'))
+  const rows = section.split('\n').filter(line => line.startsWith('| 1 |'))
+  assert.equal(rows.length, 1)
+})
+
+test('a doc/test hit is demoted below real source hits when trimming', () => {
+  // A single test file can contain dozens of dangerous-looking literals (it
+  // exercises injection on purpose). Without the demotion it fills the budget
+  // and buries every hit in actual source.
+  const signals = [
+    ...Array.from({ length: 5 }, (_, index) => ({
+      ruleId: 'x', name: 'n', severity: 'critical', filePath: 'test/fixture.test.js',
+      line: index + 1, excerpt: 'x', hint: 'h', lowConfidence: true, nearInput: false,
+    })),
+    { ruleId: 'y', name: 'n', severity: 'high', filePath: 'src/db.js', line: 9, excerpt: 'y', hint: 'h', lowConfidence: false, nearInput: false },
+  ]
+  const section = formatSignalsSection(signals)
+  assert.ok(section.indexOf('src/db.js:9') < section.indexOf('test/fixture.test.js:1'))
+})
+
 test('scanner ignores documentation prose in skill/prompt modules', () => {
   // Built-in Skill modules store Chinese Markdown inside template literals. Every
   // dangerous API named there is a mention, not a call site; scanning them used to

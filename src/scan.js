@@ -419,20 +419,65 @@ function isProseHeavy(lines) {
   return prose >= 6 && prose / lines.length >= PROSE_HEAVY_RATIO
 }
 
+/**
+ * Shapes that read request-controlled input. A sink in a file that also reads
+ * request data is far more likely to be reachable than the same sink in a
+ * utility module; the scan cannot prove the data flow (no AST, no call graph),
+ * so this only ranks and labels leads — it never raises severity on its own.
+ */
+const INPUT_SOURCE = /(?:\breq(?:uest)?\.(?:query|body|params|cookies?|headers?|files?|url)\b|\brequest\.(?:args|form|json|values|get_json|GET|POST|COOKIES|headers|files|body)\b|\$_(?:GET|POST|REQUEST|COOKIES|FILES|SERVER)\b|\bparams\[|\bctx\.(?:query|params|request\.body)\b|\br\.URL\.Query\(\)|\bc\.(?:Query|Param|PostForm)\(|\bHttpServletRequest\b|\bgetParameter\s*\()/i
+
+/** How many lines away from an input read a sink still counts as "near". */
+const NEAR_INPUT_LINES = 40
+
 /** Severity ranking used when trimming the collected signals. */
 const SEVERITY_ORDER = { critical: 0, high: 1, medium: 2, low: 3, info: 4 }
 
 /**
- * Order signals for prompt embedding: worst severity first, then by location.
- * Trimming must happen AFTER this sort — collecting in path order and breaking
- * early let the first alphabetical files eat the whole budget and silently
- * dropped critical hits from later files.
+ * Order signals for prompt embedding: worst severity first, then sinks sitting
+ * next to a request-input read, then by location. Trimming must happen AFTER
+ * this sort — collecting in path order and breaking early let the first
+ * alphabetical files eat the whole budget and silently dropped critical hits
+ * from later files.
+ *
+ * A hit in a docs/test/fixture file is demoted two severity steps: those files
+ * are full of dangerous-looking literals (a scanner's own rule table, a test
+ * fixture that exercises SQL injection) and without the demotion a single test
+ * file can fill the whole signal budget and bury every real source hit.
  */
 function rankSignals(signals) {
+  const rank = signal => (SEVERITY_ORDER[signal.severity] ?? 9) + (signal.lowConfidence ? 2 : 0)
   return [...signals].sort((a, b) =>
-    (SEVERITY_ORDER[a.severity] ?? 9) - (SEVERITY_ORDER[b.severity] ?? 9)
+    rank(a) - rank(b)
+    || (a.nearInput ? 0 : 1) - (b.nearInput ? 0 : 1)
     || a.filePath.localeCompare(b.filePath)
     || a.line - b.line)
+}
+
+/**
+ * Line numbers (1-based) where the file reads request-controlled input. Used
+ * only to rank a sink that sits next to such a read above an identical sink in
+ * a module that never touches a request.
+ */
+function collectInputLines(lines, proseHeavy) {
+  const hits = []
+  for (let index = 0; index < lines.length; index++) {
+    const line = lines[index]
+    if (!line || line.length > 4000) continue
+    if (proseHeavy && MARKDOWN_LINE.test(line)) continue
+    if (COMMENT_LINE.test(line)) continue
+    if (!INPUT_SOURCE.test(line)) continue
+    hits.push(index + 1)
+  }
+  return hits
+}
+
+/** True when `line` sits within NEAR_INPUT_LINES of a request-input read. */
+function isNearInput(inputLines, line) {
+  for (const inputLine of inputLines) {
+    if (Math.abs(inputLine - line) <= NEAR_INPUT_LINES) return true
+  }
+  return false
 }
 
 /**
@@ -447,6 +492,7 @@ function scanFileForSignals(filePath, content) {
   const lines = content.split(/\r?\n/)
   const proseHeavy = isProseHeavy(lines)
   const lowConfidence = isLowSignalPath || proseHeavy
+  const inputLines = collectInputLines(lines, proseHeavy)
   for (const rule of RULES) {
     let hits = 0
     for (let index = 0; index < lines.length && hits < MAX_HITS_PER_RULE; index++) {
@@ -477,6 +523,7 @@ function scanFileForSignals(filePath, content) {
         excerpt: window.replace(/\s+/g, ' ').trim().slice(0, EXCERPT_MAX),
         hint: rule.hint,
         lowConfidence,
+        nearInput: isNearInput(inputLines, index + 1),
       })
     }
   }
@@ -502,6 +549,7 @@ function scanFileForSignals(filePath, content) {
       excerpt: line.trim().slice(0, EXCERPT_MAX),
       hint: `字面量熵值偏高（疑似真实密钥，长度 ${literal.length}），确认是否为可用凭据；真实密钥需立即轮换`,
       lowConfidence,
+      nearInput: isNearInput(inputLines, index + 1),
     })
   }
   return signals
@@ -581,22 +629,37 @@ export async function scanRepositorySignalsAsync(repoPath, files) {
  */
 export function formatSignalsSection(signals) {
   if (!signals?.length) return ''
-  const order = { critical: 0, high: 1, medium: 2, low: 3, info: 4 }
-  const sorted = [...signals].sort((a, b) => (order[a.severity] ?? 9) - (order[b.severity] ?? 9) || a.filePath.localeCompare(b.filePath) || a.line - b.line)
+  const sorted = rankSignals(signals)
+  const nearCount = sorted.filter(signal => signal.nearInput).length
   const lines = [
     '# 静态扫描线索',
     '',
     '以下是正则静态扫描给出的可疑位置，**只是线索不是结论**——其中相当一部分可能是误报。',
     '审计时请逐条打开对应位置核实：确认为真实问题的按正常流程上报漏洞；排除的无需上报，也不要直接照抄线索措辞。',
+  ]
+  if (nearCount > 0) {
+    lines.push(
+      '',
+      `标记「邻近取参」的 ${nearCount} 条：同一文件内 ${NEAR_INPUT_LINES} 行范围内出现了读取请求参数（query/body/params/头/Cookie）的代码，说明这一带的数据很可能来自用户。但这只是**位置相关，不是数据流证明**——仍须自己顺着变量确认该 sink 真的吃到了外部输入。`,
+    )
+  }
+  lines.push(
     '',
     '| # | 严重度 | 位置 | 代码行 | 检查要点 |',
     '| --- | --- | --- | --- | --- |',
-  ]
+  )
   sorted.forEach((signal, index) => {
     const location = `${signal.filePath}:${signal.line}`.replaceAll('|', '\\|')
     const excerpt = signal.excerpt.replaceAll('|', '\\|')
-    const confidence = signal.lowConfidence ? '（文档/测试类文件，优先怀疑误报）' : ''
-    lines.push(`| ${index + 1} | ${signal.severity}${confidence} | ${location} | \`${excerpt}\` | ${signal.hint} |`)
+    const flags = [
+      signal.lowConfidence ? '文档/测试类文件，优先怀疑误报' : '',
+      signal.nearInput ? '邻近取参' : '',
+    ].filter(Boolean).join('；')
+    const confidence = flags ? `（${flags}）` : ''
+    // A hint containing a pipe would split the table cell and garble every row
+    // after it, so escape it like the excerpt.
+    const hint = String(signal.hint ?? '').replaceAll('|', '\\|')
+    lines.push(`| ${index + 1} | ${signal.severity}${confidence} | ${location} | \`${excerpt}\` | ${hint} |`)
   })
   if (sorted.length >= MAX_TOTAL_SIGNALS) {
     lines.push('', `（线索过多，仅显示前 ${MAX_TOTAL_SIGNALS} 条；完整审计仍以文件清单为准，不要只盯线索）`)

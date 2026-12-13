@@ -342,3 +342,62 @@ test('a resume that would immediately re-hit the budget is refused with a fix', 
     cleanup()
   }
 })
+
+test('a completed run records how much of its scope it actually read', () => {
+  const { runner, store, entry, cleanup } = harness()
+  try {
+    entry.auditedList = ['a.js', 'b.js', 'c.js', 'd.js']
+    entry.readFiles = new Set(['a.js', 'b.js'])
+    entry.summary = '审完了'
+
+    runner.finish('run-1', {})
+
+    const run = store.getRun('run-1')
+    assert.equal(run.status, 'completed')
+    assert.equal(run.progress.coverageRead, 2)
+    assert.equal(run.progress.coverageTotal, 4)
+    assert.equal(run.progress.coveragePct, 50)
+    assert.equal(run.progress.coverageLow, true)
+    assert.deepEqual(run.progress.unreadFiles, ['c.js', 'd.js'])
+    // The caveat must reach the summary too: the report renders the summary, and
+    // an unqualified "完成" is exactly the reading this guards against.
+    assert.match(run.summary, /覆盖率提示/)
+    assert.match(run.progress.note, /覆盖率提示/)
+  } finally {
+    cleanup()
+  }
+})
+
+test('a run that read most of its scope gets no coverage caveat', () => {
+  const { runner, store, entry, cleanup } = harness()
+  try {
+    entry.auditedList = ['a.js', 'b.js', 'c.js', 'd.js', 'e.js']
+    entry.readFiles = new Set(['a.js', 'b.js', 'c.js', 'd.js'])
+    entry.summary = '审完了'
+
+    runner.finish('run-1', {})
+
+    const run = store.getRun('run-1')
+    assert.equal(run.progress.coverageLow, false)
+    assert.doesNotMatch(run.summary, /覆盖率提示/)
+  } finally {
+    cleanup()
+  }
+})
+
+test('a cancelled run does not get a coverage caveat', () => {
+  const { runner, store, entry, cleanup } = harness()
+  try {
+    entry.auditedList = ['a.js', 'b.js']
+    entry.readFiles = new Set()
+    entry.summary = ''
+
+    runner.finish('run-1', { cancelled: true })
+
+    const run = store.getRun('run-1')
+    assert.equal(run.status, 'cancelled')
+    assert.doesNotMatch(String(run.summary ?? ''), /覆盖率提示/)
+  } finally {
+    cleanup()
+  }
+})
