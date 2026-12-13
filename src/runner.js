@@ -12,7 +12,7 @@ import { listChangedByMtime, listChangedFiles, readHeadCommit, restrictPlanToFil
 import { analyseReachability, formatAttackSurfaceSection } from './reach.js'
 import { chainSignature, detectChains, formatChainSection } from './chain.js'
 import { formatEvidenceProblems, normaliseRelativePath, verifyFindingEvidence } from './verify.js'
-import { REVIEW_STATUSES, clip, nowIso } from './util.js'
+import { clip, nowIso } from './util.js'
 
 /**
  * Host cancellation is best-effort: `agent.cancel()` may not always produce an
