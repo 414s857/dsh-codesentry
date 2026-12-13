@@ -166,6 +166,9 @@ async function handleApi(req, res, url, route, context) {
       if (body.scaOnlineLookup !== undefined) {
         store.setSetting('scaOnlineLookup', body.scaOnlineLookup === true || body.scaOnlineLookup === 'true')
       }
+      if (body.coverageGateEnabled !== undefined) {
+        store.setSetting('coverageGateEnabled', body.coverageGateEnabled === true || body.coverageGateEnabled === 'true')
+      }
       if (body.enforceReadOnlyTools !== undefined) {
         store.setSetting('enforceReadOnlyTools', body.enforceReadOnlyTools === true || body.enforceReadOnlyTools === 'true')
       }
@@ -571,7 +574,34 @@ async function handleFindings(req, res, segments, context) {
   if (method === 'GET' && segments.length === 2) {
     const finding = store.getFinding(id)
     if (!finding) throw httpError(404, '漏洞记录不存在')
-    sendJson(res, 200, { finding })
+    // Combination chains this finding takes part in, so the detail view can say
+    // "this one only matters together with that one" instead of showing it in
+    // isolation. Members are resolved to titles here: the UI has no way to look
+    // up an arbitrary finding id, and a chain of bare ids tells the reader
+    // nothing.
+    const chains = finding.task_id
+      ? store
+        .listChains({ taskId: finding.task_id })
+        .filter(chain => chain.status !== 'rejected' && chain.members.includes(finding.id))
+        .map(chain => ({
+          ...chain,
+          members: chain.members.map((memberId) => {
+            const member = store.getFinding(memberId)
+            return member
+              ? {
+                id: member.id,
+                title: member.title,
+                severity: member.severity,
+                file_path: member.file_path,
+                line_start: member.line_start,
+                line_end: member.line_end,
+                self: member.id === finding.id,
+              }
+              : { id: memberId, title: '（已删除）', self: false }
+          }),
+        }))
+      : []
+    sendJson(res, 200, { finding, chains })
     return
   }
   if (method === 'GET' && segments.length === 3 && segments[2] === 'context') {

@@ -19,9 +19,13 @@ import { AuditRunner } from '../src/runner.js'
 function stubStore(settings = {}) {
   const runs = new Map()
   const tasks = new Map()
+  const findings = []
+  const chains = []
   return {
     runs,
     tasks,
+    findings,
+    chains,
     // Empty on purpose: the constructor demotes any run the store still reports
     // as active, which would pre-pause the fixture run.
     activeRuns: () => [],
@@ -40,6 +44,13 @@ function stubStore(settings = {}) {
       if (task) Object.assign(task, patch)
     },
     countFindingsForRun: () => 0,
+    listFindings: ({ taskId, runId } = {}) => findings.filter(finding =>
+      (!taskId || finding.task_id === taskId) && (!runId || finding.run_id === runId)),
+    addChain: (taskId, input) => {
+      const chain = { id: `chain-${chains.length + 1}`, task_id: taskId, status: 'candidate', ...input }
+      chains.push(chain)
+      return { chain, created: true }
+    },
     getShard: () => undefined,
     listShards: () => [],
     listRuns: (taskId, limit = 50) => [...runs.values()]
@@ -249,24 +260,18 @@ test('a run that completed naturally is not cancelled', () => {
   }
 })
 
-test('a budget stop inside a slice does not launch the next slice', async () => {
+test('a budget stop pauses the run instead of handing over to review', () => {
   const { runner, store, entry, cleanup } = harness()
-  const launched = []
-  runner.launchShard = async () => { launched.push('next') }
-  runner.startAggregation = async () => { launched.push('aggregate') }
+  let reviews = 0
+  runner.maybeStartReview = () => { reviews += 1 }
   try {
-    entry.kind = 'shard'
-    entry.shardId = 'shard-1'
-    entry.shardIndex = 0
-    entry.plan = { shards: [{ files: [] }] }
-    store.getShard = () => ({ id: 'shard-1', name: 's1', index: 0, files_read: [] })
-    store.updateShard = () => {}
     entry.stopRequested = { error: '达到 token 预算上限 3000000' }
 
-    await runner.onShardIdle('run-1')
+    runner.handleIdle('run-1')
 
-    assert.deepEqual(launched, [], 'no further slice may start after a budget stop')
+    assert.equal(reviews, 0, 'a budget stop must not start the review pass')
     assert.equal(store.getRun('run-1').status, 'paused')
+    assert.match(store.getRun('run-1').error, /达到 token 预算上限/)
   } finally {
     cleanup()
   }
@@ -344,7 +349,9 @@ test('a resume that would immediately re-hit the budget is refused with a fix', 
 })
 
 test('a completed run records how much of its scope it actually read', () => {
-  const { runner, store, entry, cleanup } = harness()
+  // Gate off: this case is about the *recording*, not about the pause. The gate
+  // itself is pinned by the tests below.
+  const { runner, store, entry, cleanup } = harness({ coverageGateEnabled: false })
   try {
     entry.auditedList = ['a.js', 'b.js', 'c.js', 'd.js']
     entry.readFiles = new Set(['a.js', 'b.js'])
@@ -363,6 +370,97 @@ test('a completed run records how much of its scope it actually read', () => {
     // an unqualified "完成" is exactly the reading this guards against.
     assert.match(run.summary, /覆盖率提示/)
     assert.match(run.progress.note, /覆盖率提示/)
+  } finally {
+    cleanup()
+  }
+})
+
+test('the coverage gate holds a thin run as paused instead of completed', () => {
+  const { runner, store, entry, cleanup } = harness()
+  try {
+    entry.auditedList = ['a.js', 'b.js', 'c.js', 'd.js']
+    entry.readFiles = new Set(['a.js'])
+    entry.summary = '审完了'
+
+    runner.finish('run-1', {})
+
+    const run = store.getRun('run-1')
+    assert.equal(run.status, 'paused')
+    assert.equal(run.finished_at, null, 'a paused run has no finish time')
+    assert.equal(run.progress.stage, '覆盖不足')
+    assert.match(run.progress.note, /覆盖不足/)
+    assert.match(run.progress.note, /点击「继续」/)
+    // The progress is kept so 「继续」 can pick up from here.
+    assert.equal(store.getTask('task-1').status, 'paused')
+    assert.ok(runner.paused.has('run-1'), 'the entry is kept for a resume')
+    assert.equal(entry.coverageGateApplied, true)
+    // A gate pause keeps the caveat in the summary too: the report renders the
+    // summary, and "审完了" alone would read as a clean sweep.
+    assert.match(run.summary, /覆盖率提示/)
+  } finally {
+    cleanup()
+  }
+})
+
+test('the coverage gate fires at most once per run', () => {
+  const { runner, store, entry, cleanup } = harness()
+  try {
+    entry.auditedList = ['a.js', 'b.js', 'c.js', 'd.js']
+    entry.readFiles = new Set(['a.js'])
+    runner.finish('run-1', {})
+    assert.equal(store.getRun('run-1').status, 'paused')
+
+    // The agent was asked once and still did not read them: its call stands, the
+    // run must not be trapped in a pause loop.
+    store.runs.set('run-1', { ...store.getRun('run-1'), status: 'running', finished_at: null })
+    entry.finishing = false
+    runner.active.set('run-1', entry)
+    runner.finish('run-1', {})
+    assert.equal(store.getRun('run-1').status, 'completed')
+  } finally {
+    cleanup()
+  }
+})
+
+test('the coverage gate never pauses a scheduled task', () => {
+  const { runner, store, entry, cleanup } = harness()
+  try {
+    store.tasks.set('task-1', {
+      id: 'task-1',
+      status: 'running',
+      schedule_type: 'cron',
+      schedule_cron: '0 2 * * *',
+      enabled: true,
+    })
+    entry.auditedList = ['a.js', 'b.js', 'c.js', 'd.js']
+    entry.readFiles = new Set(['a.js'])
+
+    runner.finish('run-1', {})
+
+    // Pausing a scheduled task would silently stop the whole schedule; the thin
+    // report is flagged in the summary instead.
+    assert.notEqual(store.getRun('run-1').status, 'paused')
+    assert.match(store.getRun('run-1').summary, /覆盖率提示/)
+  } finally {
+    cleanup()
+  }
+})
+
+test('a failed or cancelled run is never turned into a coverage pause', () => {
+  const { runner, store, entry, cleanup } = harness()
+  try {
+    entry.auditedList = ['a.js', 'b.js', 'c.js', 'd.js']
+    entry.readFiles = new Set()
+
+    runner.finish('run-1', { cancelled: true })
+    assert.equal(store.getRun('run-1').status, 'cancelled')
+
+    store.runs.set('run-1', { ...store.getRun('run-1'), status: 'running' })
+    entry.finishing = false
+    entry.coverageGateApplied = false
+    runner.active.set('run-1', entry)
+    runner.finish('run-1', { error: '模型挂了' })
+    assert.equal(store.getRun('run-1').status, 'failed')
   } finally {
     cleanup()
   }
@@ -397,6 +495,166 @@ test('a cancelled run does not get a coverage caveat', () => {
     const run = store.getRun('run-1')
     assert.equal(run.status, 'cancelled')
     assert.doesNotMatch(String(run.summary ?? ''), /覆盖率提示/)
+  } finally {
+    cleanup()
+  }
+})
+
+test('the coverage gate fires before the review handover, not only at finish', () => {
+  // The audit phase hands over to review without ever calling finish(), so a gate
+  // that lived only in finish() would let a thin run sail into review and be
+  // reported as complete. It has to be decided at the handover.
+  const { runner, store, entry, cleanup } = harness()
+  let reviews = 0
+  runner.startReview = async () => { reviews += 1 }
+  try {
+    entry.auditedList = ['a.js', 'b.js', 'c.js', 'd.js']
+    entry.readFiles = new Set(['a.js'])
+    entry.summary = '审完了'
+
+    return runner.maybeStartReview('run-1').then(() => {
+      assert.equal(reviews, 0, 'a thin run must not reach the review pass')
+      const run = store.getRun('run-1')
+      assert.equal(run.status, 'paused')
+      assert.equal(run.progress.stage, '覆盖不足')
+      assert.match(run.progress.note, /覆盖不足，已保留进度并暂停/)
+      // The audit session must stay alive so 「继续」 can ask it to read the rest.
+      assert.equal(runner.paused.has('run-1'), true)
+    })
+  } finally {
+    cleanup()
+  }
+})
+
+test('a review phase keeps the coverage numbers the audit phase measured', () => {
+  // The review session has no audited list of its own, so its finish() would
+  // blank coverageRead/Total/Pct to null and the run record would lose the only
+  // durable "how much was actually read" number.
+  const { runner, store, entry, cleanup } = harness()
+  try {
+    entry.kind = 'review'
+    entry.progress = {
+      ...entry.progress,
+      percent: 95,
+      coveragePct: 50,
+      coverageRead: 2,
+      coverageTotal: 4,
+      coverageLow: true,
+      unreadFiles: ['c.js', 'd.js'],
+    }
+
+    runner.finish('run-1', {})
+
+    const run = store.getRun('run-1')
+    assert.equal(run.status, 'completed')
+    assert.equal(run.progress.coverageRead, 2)
+    assert.equal(run.progress.coverageTotal, 4)
+    assert.equal(run.progress.coveragePct, 50)
+    assert.deepEqual(run.progress.unreadFiles, ['c.js', 'd.js'])
+  } finally {
+    cleanup()
+  }
+})
+
+test('the coverage gate can be switched off in the settings', () => {
+  const { runner, store, entry, cleanup } = harness({ coverageGateEnabled: false })
+  try {
+    entry.auditedList = ['a.js', 'b.js', 'c.js', 'd.js']
+    entry.readFiles = new Set(['a.js'])
+    entry.summary = '审完了'
+
+    runner.finish('run-1', {})
+
+    // Off means "report it, do not hold the run": the run completes and the
+    // caveat stays in the summary so a thin sweep is still visible.
+    const run = store.getRun('run-1')
+    assert.equal(run.status, 'completed')
+    assert.match(run.summary, /覆盖率提示/)
+    assert.equal(entry.coverageGateApplied, undefined)
+  } finally {
+    cleanup()
+  }
+})
+
+test('chains are nominated even when the review pass is disabled', () => {
+  // The report can still show the pairs as unverified candidates, and losing
+  // them because nobody was going to re-check them would be strictly worse.
+  const { runner, store, cleanup } = harness({ findingReviewEnabled: false })
+  let reviews = 0
+  runner.startReview = async () => { reviews += 1 }
+  try {
+    store.findings.push(
+      {
+        id: 'f1',
+        task_id: 'task-1',
+        run_id: 'run-1',
+        title: '任意文件上传',
+        severity: 'high',
+        category: '文件上传与 XXE',
+        file_path: 'src/a.js',
+        line_start: 1,
+      },
+      {
+        id: 'f2',
+        task_id: 'task-1',
+        run_id: 'run-1',
+        title: '命令执行',
+        severity: 'critical',
+        category: '命令注入与代码执行',
+        file_path: 'src/b.js',
+        line_start: 2,
+      },
+    )
+
+    return runner.maybeStartReview('run-1').then(() => {
+      assert.equal(reviews, 0, 'the review session must not start when it is disabled')
+      assert.equal(store.chains.length, 1, 'the chain is still nominated for the report')
+      assert.equal(store.chains[0].kind, 'upload-to-rce')
+      assert.deepEqual(store.chains[0].members, ['f1', 'f2'])
+      assert.equal(store.getRun('run-1').status, 'completed')
+    })
+  } finally {
+    cleanup()
+  }
+})
+
+test('a broken chain nomination does not fail the review handover', () => {
+  const { runner, store, cleanup } = harness()
+  const logs = []
+  runner.log = message => logs.push(message)
+  let reviewArgs = null
+  runner.startReview = async (runId, sourceEntry, findings, chains) => { reviewArgs = { findings, chains } }
+  try {
+    store.findings.push(
+      {
+        id: 'f1',
+        task_id: 'task-1',
+        run_id: 'run-1',
+        title: '任意文件上传',
+        severity: 'high',
+        category: '文件上传与 XXE',
+        file_path: 'src/a.js',
+        line_start: 1,
+      },
+      {
+        id: 'f2',
+        task_id: 'task-1',
+        run_id: 'run-1',
+        title: '命令执行',
+        severity: 'critical',
+        category: '命令注入与代码执行',
+        file_path: 'src/b.js',
+        line_start: 2,
+      },
+    )
+    store.addChain = () => { throw new Error('chains table is gone') }
+
+    return runner.maybeStartReview('run-1').then(() => {
+      assert.ok(reviewArgs, 'the review still starts')
+      assert.deepEqual(reviewArgs.chains, [], 'the failed nomination degrades to no chains')
+      assert.equal(logs.length, 1)
+      assert.match(logs[0], /组合利用链生成失败/)
+    })
   } finally {
     cleanup()
   }

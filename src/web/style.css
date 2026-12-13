@@ -321,6 +321,13 @@ tbody tr:hover { background: var(--row-hover); }
 .mode-option b { font-size: 13px; }
 .mode-option small { color: var(--muted); font-size: 11.5px; line-height: 1.4; }
 
+/* ── Combination chains in the finding detail ──────── */
+.chain-list { display: flex; flex-direction: column; gap: 8px; }
+.chain-item { padding: 10px 12px; border: 1px solid var(--line); border-left: 3px solid var(--brand); border-radius: 8px; background: var(--soft-bg); }
+.chain-item .hint { font-size: 11.5px; color: var(--muted); line-height: 1.5; }
+.chain-item .prose { font-size: 12.5px; margin-top: 4px; }
+.chain-item small { margin-left: 4px; color: var(--muted); font-size: 11px; }
+
 /* ── Directory picker ──────────────────────────────── */
 .overlay-nested { z-index: 60; }
 .dir-dialog { width: min(720px, calc(100vw - 40px)); max-height: calc(100vh - 80px); display: flex; flex-direction: column; overflow: hidden; }

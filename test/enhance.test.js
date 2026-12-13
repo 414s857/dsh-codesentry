@@ -310,6 +310,54 @@ test('scanner ignores regex literals that define a detector', () => {
   }
 })
 
+test('scanner ignores rule-table labels that merely name a dangerous API', () => {
+  // `id: 'php-unserialize'` and `hint: '确认 unserialize …'` are labels. A
+  // self-scan used to report them as deserialization sinks, which put the
+  // scanner's own rule table at the top of its own lead list.
+  const root = makeRepo({
+    'table.js': [
+      'const RULES = [',
+      '  {',
+      "    id: 'php-unserialize',",
+      "    name: 'PHP 反序列化入口',",
+      "    hint: '确认 unserialize 的输入是否用户可控，并检查是否存在可利用的 POP 链',",
+      '  },',
+      '  {',
+      "    id: 'proto',",
+      "    hint: '确认是否过滤 __proto__/constructor/prototype 键',",
+      '  },',
+      ']',
+    ].join('\n'),
+  })
+  try {
+    const { signals } = scanRepositorySignals(root, ['table.js'])
+    assert.deepEqual(signals, [], `expected no signals, got ${signals.map(s => `${s.ruleId}:${s.line}`).join(',')}`)
+  } finally {
+    cleanup(root)
+  }
+})
+
+test('a metadata-looking prefix does not hide a real concatenation', () => {
+  // The label skip only covers a bare quoted string that ends the line. A
+  // `note:` whose value is actually built from a variable is still code, and
+  // skipping it would create a blind spot that an innocent-looking key hides.
+  const root = makeRepo({
+    'repo.js': [
+      'export function find(id) {',
+      '  return {',
+      "    note: 'SELECT * FROM t WHERE id = ' + id,",
+      '  }',
+      '}',
+    ].join('\n'),
+  })
+  try {
+    const { signals } = scanRepositorySignals(root, ['repo.js'])
+    assert.ok(signals.some(signal => signal.ruleId.startsWith('sql-')), 'a real concatenation must still be reported')
+  } finally {
+    cleanup(root)
+  }
+})
+
 test('scanner still reports a real call site next to documentation', () => {
   // The prose filter must not swallow the whole file: code below the docs is code.
   const mixed = [

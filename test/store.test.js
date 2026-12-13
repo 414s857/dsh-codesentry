@@ -125,3 +125,90 @@ test('paused runs survive a reopen (resumable across restarts)', () => {
     cleanup()
   }
 })
+
+test('addChain keeps one row per signature and refreshes its text', () => {
+  const { store, cleanup } = freshStore()
+  try {
+    const task = store.createTask({ name: 't', repo_path: process.cwd(), prompt_ids: [] })
+    const run = store.createRun(task.id, 'manual')
+    const first = store.addChain(task.id, {
+      run_id: run.id,
+      signature: 'upload-to-rce|f1,f2',
+      kind: 'upload-to-rce',
+      title: '上传 → 执行',
+      severity: 'critical',
+      members: ['f1', 'f2'],
+      rationale: 'r1',
+      verify: 'v1',
+    })
+    assert.equal(first.created, true)
+    assert.equal(first.chain.status, 'candidate')
+
+    const again = store.addChain(task.id, {
+      run_id: run.id,
+      signature: 'upload-to-rce|f1,f2',
+      title: '上传 → 执行（更新）',
+      severity: 'critical',
+      members: ['f1', 'f2'],
+      rationale: 'r2',
+      verify: 'v2',
+    })
+    assert.equal(again.created, false, 're-nominating the same pair must not duplicate it')
+    assert.equal(again.chain.id, first.chain.id)
+    assert.equal(again.chain.title, '上传 → 执行（更新）')
+    assert.equal(again.chain.rationale, 'r2')
+    assert.deepEqual(again.chain.members, ['f1', 'f2'])
+    assert.equal(store.listChains({ taskId: task.id }).length, 1)
+  } finally {
+    cleanup()
+  }
+})
+
+test('updateChain keeps omitted fields and counts by run and status', () => {
+  const { store, cleanup } = freshStore()
+  try {
+    const task = store.createTask({ name: 't', repo_path: process.cwd(), prompt_ids: [] })
+    const run = store.createRun(task.id, 'manual')
+    const { chain } = store.addChain(task.id, {
+      run_id: run.id,
+      signature: 'sig-1',
+      kind: 'ssrf-to-credential',
+      title: 'SSRF → 凭据',
+      severity: 'high',
+      members: ['f1', 'f2'],
+      rationale: 'r',
+      verify: 'v',
+    })
+
+    store.updateChain(chain.id, { status: 'confirmed', note: '成立', reviewed_at: '2026-01-02T00:00:00Z' })
+    const updated = store.getChain(chain.id)
+    assert.equal(updated.status, 'confirmed')
+    assert.equal(updated.note, '成立')
+    assert.equal(updated.reviewed_at, '2026-01-02T00:00:00Z')
+    assert.equal(updated.severity, 'high', 'severity must survive a patch that omits it')
+    assert.equal(updated.title, 'SSRF → 凭据')
+
+    assert.equal(store.countChains({ runId: run.id }), 1)
+    assert.equal(store.countChains({ runId: run.id, status: 'confirmed' }), 1)
+    assert.equal(store.countChains({ runId: run.id, status: 'rejected' }), 0)
+    assert.equal(store.countChains({ runId: 'other-run' }), 0)
+  } finally {
+    cleanup()
+  }
+})
+
+test('chains are scoped to their task', () => {
+  const { store, cleanup } = freshStore()
+  try {
+    const one = store.createTask({ name: 'a', repo_path: process.cwd(), prompt_ids: [] })
+    const two = store.createTask({ name: 'b', repo_path: process.cwd(), prompt_ids: [] })
+    store.addChain(one.id, { signature: 'sig-a', kind: 'k', title: 't', severity: 'high', members: ['x', 'y'] })
+    store.addChain(two.id, { signature: 'sig-b', kind: 'k', title: 't', severity: 'high', members: ['x', 'y'] })
+
+    assert.equal(store.listChains({ taskId: one.id }).length, 1)
+    assert.equal(store.listChains({ taskId: two.id }).length, 1)
+    assert.equal(store.listChains().length, 2)
+  } finally {
+    cleanup()
+  }
+})

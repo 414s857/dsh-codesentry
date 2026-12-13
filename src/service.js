@@ -206,6 +206,7 @@ export function buildState(store, { dataDir, maxConcurrentRuns } = {}) {
       defaultProvider: '',
       defaultModel: '',
       scaOnlineLookup: true,
+      coverageGateEnabled: true,
     }),
     severities: SEVERITIES,
     promptPresets: presetSummaries(prompts),

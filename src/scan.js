@@ -419,11 +419,25 @@ const COMMENT_LINE = /^\s*(?:\/\/|#|\*|\/\*)/
 
 /**
  * A line that *defines* a pattern instead of calling an API: rule tables in
- * scanners and linters (`pattern: /pickle\.loads/`), `new RegExp('…')`. The
- * dangerous keyword there is the text of a detector, not a call site, and
- * reporting it makes the scanner flag itself on every self-scan.
+ * scanners and linters (`pattern: /pickle\.loads/`), pairing tables
+ * (`from: /unserialize/i, to: /rce/i`), `new RegExp('…')`. The dangerous
+ * keyword there is the text of a detector, not a call site, and reporting it
+ * makes the scanner flag itself on every self-scan.
  */
-const PATTERN_DEFINITION = /\b(?:pattern|skip|regex|regexp|source)\s*:\s*\/|new\s+RegExp\s*\(|RegExp\s*\(\s*['"`]/
+const PATTERN_DEFINITION = /\b(?:pattern|skip|regex|regexp|source|from|to|exclude)\s*:\s*\/|new\s+RegExp\s*\(|RegExp\s*\(\s*['"`]/
+
+/**
+ * A line that opens a rule-table / report-object field whose value is a plain
+ * prose string: `id: 'php-unserialize'`, `hint: '确认 unserialize …'`,
+ * `title: 'eval 注入'`. The dangerous keyword is a *label*, not a call site, and
+ * these lines are what a scanner finds when it scans its own rule table.
+ *
+ * Deliberately narrow: the value must be one quoted string that ends the line,
+ * with no `+` or `${` inside. `note: 'SELECT … ' + id` is a real concatenation
+ * and must still be reported, and the anchor is the line start so the same keys
+ * inside a call's arguments are unaffected.
+ */
+const METADATA_LINE = /^\s*(?:id|name|hint|title|label|summary|rationale|verify|description|note)\s*:\s*(['"`])[^'"`+$]*\1\s*,?\s*$/
 
 /**
  * Documentation modules are still scanned, but their Markdown-shaped lines are
@@ -539,9 +553,11 @@ function scanFileForSignals(filePath, content) {
       if (proseHeavy && windowLines.some(line => MARKDOWN_LINE.test(line ?? ''))) continue
       const window = rule.spanning ? windowLines.join('\n') : lines[index]
       if (!window || window.length > 4000 * SPAN_LINES) continue
-      // A detector's own regex literal or a comment mentioning an API is not a
-      // call site; both are skipped everywhere, not just in test/doc files.
+      // A detector's own regex literal, a rule-table label (`id: 'php-unserialize'`)
+      // or a comment mentioning an API is not a call site; all are skipped
+      // everywhere, not just in test/doc files.
       if (PATTERN_DEFINITION.test(window)) continue
+      if (METADATA_LINE.test(window)) continue
       if (COMMENT_LINE.test(window)) continue
       if (rule.skip && rule.skip.test(window)) continue
       if (!rule.pattern.test(window)) continue
@@ -568,7 +584,7 @@ function scanFileForSignals(filePath, content) {
     const line = lines[index]
     if (!line || line.length > 4000) continue
     if (proseHeavy && MARKDOWN_LINE.test(line)) continue
-    if (COMMENT_LINE.test(line) || PATTERN_DEFINITION.test(line)) continue
+    if (COMMENT_LINE.test(line) || PATTERN_DEFINITION.test(line) || METADATA_LINE.test(line)) continue
     const literal = matchHighEntropySecret(line)
     if (!literal) continue
     secretHits += 1

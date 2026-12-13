@@ -1,5 +1,6 @@
 import { escapeHtml, REVIEW_STATUSES, SEVERITIES } from './util.js'
 import { SHARD_STATUS_LABELS, planShards } from './sharding.js'
+import { CHAIN_STATUS_LABELS } from './chain.js'
 import { buildSarifReport } from './sarif.js'
 
 const SEVERITY_LABELS = {
@@ -42,6 +43,7 @@ const TASK_STATUS_LABELS = {
   draft: '草稿',
   scheduled: '已排期',
   running: '运行中',
+  paused: '已暂停',
   completed: '已完成',
   failed: '失败',
   cancelled: '已取消',
@@ -49,6 +51,7 @@ const TASK_STATUS_LABELS = {
 
 const RUN_STATUS_LABELS = {
   running: '运行中',
+  paused: '已暂停',
   completed: '已完成',
   failed: '失败',
   cancelled: '已取消',
@@ -81,6 +84,7 @@ export function buildTaskReport(store, taskId, format = 'markdown', { type = 'st
   const shards = buildShardCoverage(store, runs[0])
   const runComparison = buildRunComparison(store, taskId, runs, findings)
   const fileCoverage = buildFileCoverage(store, task, runs, shards, findings)
+  const chains = buildChains(store, taskId, findings)
   const baseName = `codesentry-report-${task.id.slice(-6)}-${stamp}`
 
   if (normalized === 'sarif') {
@@ -98,7 +102,7 @@ export function buildTaskReport(store, taskId, format = 'markdown', { type = 'st
       filename: `${baseName}.json`,
       mime: 'application/json; charset=utf-8',
       content: JSON.stringify(
-        { report: { ...meta, runComparison, fileCoverage }, task, runs, findings, coverage, shards, runComparison, fileCoverage, generatedAt: meta.generatedAt },
+        { report: { ...meta, runComparison, fileCoverage, chains }, task, runs, findings, coverage, shards, runComparison, fileCoverage, chains, generatedAt: meta.generatedAt },
         null,
         2,
       ),
@@ -108,14 +112,38 @@ export function buildTaskReport(store, taskId, format = 'markdown', { type = 'st
     return {
       filename: `${baseName}.html`,
       mime: 'text/html; charset=utf-8',
-      content: renderHtmlReport(task, runs, findings, coverage, meta, shards, runComparison, fileCoverage),
+      content: renderHtmlReport(task, runs, findings, coverage, meta, shards, runComparison, fileCoverage, chains),
     }
   }
   return {
     filename: `${baseName}.md`,
     mime: 'text/markdown; charset=utf-8',
-    content: renderMarkdownReport(task, runs, findings, coverage, meta, shards, runComparison, fileCoverage),
+    content: renderMarkdownReport(task, runs, findings, coverage, meta, shards, runComparison, fileCoverage, chains),
   }
+}
+
+/**
+ * Combination chains for the report.
+ *
+ * Only chains whose members still exist as findings are shown: a chain whose
+ * member was deleted would otherwise describe code that is no longer reported.
+ * Rejected chains are dropped from the main view (they are noise once a human
+ * or the reviewer has said "this does not compose"), but confirmed and
+ * needs-review chains stay, with their member numbers resolved by the caller.
+ */
+function buildChains(store, taskId, findings) {
+  const rows = store.listChains({ taskId })
+  if (rows.length === 0) return []
+  const known = new Set(findings.map(finding => finding.id))
+  return rows
+    .filter(chain => chain.status !== 'rejected')
+    .map(chain => ({ ...chain, members: chain.members.filter(id => known.has(id)) }))
+    .filter(chain => chain.members.length >= 2)
+    .sort((left, right) => {
+      const byStatus = (left.status === 'confirmed' ? 0 : 1) - (right.status === 'confirmed' ? 0 : 1)
+      if (byStatus !== 0) return byStatus
+      return (SEVERITY_WEIGHTS[right.severity] ?? 0) - (SEVERITY_WEIGHTS[left.severity] ?? 0)
+    })
 }
 
 /**
@@ -514,7 +542,7 @@ function htmlText(value) {
   return escapeHtml(value).replaceAll('\n', '<br>')
 }
 
-function renderMarkdownReport(task, runs, findings, coverage, meta, shards = [], runComparison = null, fileCoverage = null) {
+function renderMarkdownReport(task, runs, findings, coverage, meta, shards = [], runComparison = null, fileCoverage = null, chains = []) {
   const sorted = orderedFindings(findings)
   const lines = []
   lines.push(`# ${task.name} 代码审计报告`)
@@ -561,6 +589,41 @@ function renderMarkdownReport(task, runs, findings, coverage, meta, shards = [],
       lines.push(`${findingNumberOf(numbers, finding)}｜**${escapeCell(finding.title)}** — ${SEVERITY_LABELS[finding.severity] ?? finding.severity}（${STATUS_LABELS[finding.status] ?? finding.status}），\`${escapeCell(findingLocation(finding))}\``)
     }
     lines.push('')
+  }
+
+  if (chains.length > 0) {
+    const numbers = buildFindingNumberMap(findings)
+    const byId = new Map(findings.map(finding => [finding.id, finding]))
+    lines.push('### 组合利用链')
+    lines.push('')
+    lines.push('> 单条漏洞可能只是「中危、需要前置条件」，但两条缺陷串起来常常是另一回事。下表是把本次发现两两配对后得出的组合路径；只有复核确认的链才作为结论，其余标注状态供人工判断。')
+    lines.push('')
+    for (const chain of chains) {
+      const label = CHAIN_STATUS_LABELS[chain.status] ?? chain.status
+      lines.push(`#### ${escapeCell(chain.title)}（${SEVERITY_LABELS[chain.severity] ?? chain.severity}，${label}）`)
+      lines.push('')
+      lines.push('| 项目 | 内容 |')
+      lines.push('| --- | --- |')
+      lines.push(`| 组合类型 | ${escapeCell(chain.kind || '—')} |`)
+      const memberText = chain.members
+        .map((id) => {
+          const finding = byId.get(id)
+          if (!finding) return id
+          // A member that is not in the main body (rejected, or only in the
+          // needs-review list) has no VULN number; naming the title keeps the
+          // row readable instead of printing a bare dash.
+          const number = findingNumberOf(numbers, finding)
+          const label = number === '—' ? `「${escapeCell(finding.title)}」` : number
+          return `${label}（\`${escapeCell(findingLocation(finding))}\`）`
+        })
+        .join(' + ')
+      lines.push(`| 涉及漏洞 | ${memberText} |`)
+      lines.push(`| 状态 | ${label} |`)
+      if (chain.rationale) lines.push(`| 为什么可能是链 | ${escapeCell(chain.rationale)} |`)
+      if (chain.verify) lines.push(`| 需要确认 | ${escapeCell(chain.verify)} |`)
+      if (chain.note) lines.push(`| 复核意见 | ${escapeCell(chain.note)} |`)
+      lines.push('')
+    }
   }
 
   if (runComparison) {
@@ -819,7 +882,7 @@ function renderMarkdownReport(task, runs, findings, coverage, meta, shards = [],
   return lines.join('\n')
 }
 
-function renderHtmlReport(task, runs, findings, coverage, meta, shards = [], runComparison = null, fileCoverage = null) {
+function renderHtmlReport(task, runs, findings, coverage, meta, shards = [], runComparison = null, fileCoverage = null, chains = []) {
   const sorted = orderedFindings(findings)
   const reviewActive = hasReviewData(findings)
   const mainFindings = reviewActive
@@ -961,6 +1024,39 @@ function renderHtmlReport(task, runs, findings, coverage, meta, shards = [], run
   </div>`
     : ''
 
+  const chainSection = chains.length > 0
+    ? `<div id="chains" class="sub-block">
+    <h3>组合利用链</h3>
+    <p class="muted">单条漏洞可能只是「中危、需要前置条件」，两条缺陷串起来却可能是另一回事。下表把本次发现两两配对，列出可能的组合路径；只有复核确认的链作为结论，其余标注状态供人工判断。</p>
+    ${chains.map((chain) => {
+      const sev = SEVERITIES.includes(chain.severity) ? chain.severity : 'info'
+      const label = CHAIN_STATUS_LABELS[chain.status] ?? chain.status
+      const members = chain.members
+        .map((id) => {
+          const finding = findings.find(item => item.id === id)
+          if (!finding) return ''
+          const num = findingNumberById(finding)
+          // A member that did not make it into the main body (rejected, or only
+          // in the needs-review list) has no anchor to link to; linking to
+          // "#vuln-—" would scroll nowhere and look like a broken report.
+          const label = num === '—'
+            ? escapeHtml(finding.title)
+            : `<a href="#vuln-${num}">${num}</a>`
+          return `${label} <code>${escapeHtml(findingLocation(finding))}</code>`
+        })
+        .filter(Boolean)
+        .join(' + ')
+      return `<div class="chain-card">
+      <h4>${escapeHtml(chain.title)} <span class="sev ${sev}">${SEVERITY_LABELS[sev] ?? escapeHtml(sev)}</span> <span class="status">${escapeHtml(label)}</span></h4>
+      <p class="muted"><strong>涉及漏洞：</strong>${members || '—'}　<strong>类型：</strong>${escapeHtml(chain.kind || '—')}</p>
+      ${chain.rationale ? `<p><strong>为什么可能是链：</strong>${htmlText(chain.rationale)}</p>` : ''}
+      ${chain.verify ? `<p class="muted"><strong>需要确认：</strong>${htmlText(chain.verify)}</p>` : ''}
+      ${chain.note ? `<p><strong>复核意见：</strong>${htmlText(chain.note)}</p>` : ''}
+    </div>`
+    }).join('')}
+  </div>`
+    : ''
+
   return `<!doctype html>
 <html lang="zh-CN">
 <head>
@@ -1084,6 +1180,18 @@ tbody tr:hover { background: #fafcff; }
 .top-list code { color: var(--muted); font-size: 12px; }
 
 .sev-group { margin: 18px 0 8px; }
+.chain-card {
+  border: 1px solid var(--line);
+  border-left: 4px solid var(--medium);
+  border-radius: 10px;
+  padding: 14px 18px;
+  margin: 14px 0;
+  background: #fffdf7;
+  break-inside: avoid;
+}
+.chain-card h4 { margin: 0 0 8px; font-size: 15px; display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.chain-card p { margin: 6px 0; font-size: 13.5px; }
+.chain-card .status { font-size: 12px; color: var(--muted); border: 1px solid var(--line); border-radius: 999px; padding: 0 8px; }
 .group-title { display: flex; align-items: center; gap: 8px; font-size: 14px; color: var(--muted); border-bottom: 1px solid var(--line); padding-bottom: 6px; }
 .finding {
   border: 1px solid var(--line);
@@ -1202,6 +1310,7 @@ footer {
     ${reviewActive ? `<p class="muted">独立复核已完成：确认 ${meta.reviewCounts.confirmed ?? 0} 个进入主报告，需人工复核 ${meta.reviewCounts['needs-review'] ?? 0} 个，否决 ${meta.reviewCounts.rejected ?? 0} 个（见下方复核小节）。</p>` : ''}
     ${groupedFindings || '<p class="muted">本次审计未发现符合条件的安全问题。</p>'}
     ${reviewActive && mainFindings.length === 0 && sorted.length > 0 ? '<p class="muted">本次审计发现的问题均未通过独立复核确认，主报告暂不收录，请查看下方复核小节。</p>' : ''}
+    ${chainSection}
   </section>
 
   ${needsReviewFindings.length > 0 || rejectedFindings.length > 0 ? `<section id="review-detail">

@@ -67,7 +67,7 @@ export function normaliseRelativePath(value) {
  * `actualLineStart/End` carry the snippet-located lines when the model's
  * numbers drifted (the runner stores the corrected values).
  */
-export function verifyFindingEvidence({ repoPath, filePath, lineStart, lineEnd, snippet, allowedFiles }) {
+export function verifyFindingEvidence({ repoPath, filePath, lineStart, lineEnd, snippet }) {
   const problems = []
   const path = normaliseRelativePath(filePath)
   let actualLineStart
@@ -77,11 +77,6 @@ export function verifyFindingEvidence({ repoPath, filePath, lineStart, lineEnd, 
   if (!path) {
     problems.push('file_path 为空，必须提供仓库内的相对路径')
     return { ok: false, problems, actualLineStart, actualLineEnd, corrected }
-  }
-
-  // Shard scope: the finding must land inside the shard being audited.
-  if (allowedFiles && !allowedFiles.has(path)) {
-    problems.push(`file_path "${path}" 不在当前切片的文件清单内（跨切片问题请留到汇总阶段上报）`)
   }
 
   // Path traversal: the resolved file must stay inside the repository.

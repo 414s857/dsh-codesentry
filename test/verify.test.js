@@ -106,24 +106,6 @@ test('rejects path traversal outside the repo', () => {
   }
 })
 
-test('enforces shard scope via allowedFiles', () => {
-  const { root, cleanup } = repoWith('app.js', SAMPLE)
-  try {
-    const r = verifyFindingEvidence({
-      repoPath: root,
-      filePath: 'app.js',
-      lineStart: 5,
-      lineEnd: 5,
-      snippet: 'db.query("SELECT * FROM users WHERE id = " + id)',
-      allowedFiles: new Set(['other.js']),
-    })
-    assert.equal(r.ok, false)
-    assert.ok(r.problems.some(p => p.includes('不在当前切片')))
-  } finally {
-    cleanup()
-  }
-})
-
 test('rejects an invalid / far-out line number', () => {
   const { root, cleanup } = repoWith('app.js', SAMPLE)
   try {

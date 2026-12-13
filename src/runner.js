@@ -4,12 +4,13 @@ import { join, resolve } from 'node:path'
 import { rescheduleAfterRun } from './schedule.js'
 import { findDshSkillMirror, invalidateDshSkills, syncSkillToDsh } from './dshskills.js'
 import { skillPromptContent } from './skillpack.js'
-import { buildShardWorkspaceInfo, isEntryFile, planShards, planShardsAsync } from './sharding.js'
-import { formatSignalsSection, scanRepositorySignals, scanRepositorySignalsAsync } from './scan.js'
-import { formatScaSection, scanDependencies, scanDependenciesAsync } from './sca.js'
+import { isEntryFile, planShards, planShardsAsync } from './sharding.js'
+import { formatSignalsSection, scanRepositorySignalsAsync } from './scan.js'
+import { formatScaSection, scanDependenciesAsync } from './sca.js'
 import { collectHistory, formatHistorySection, formatScopeSection } from './history.js'
 import { listChangedByMtime, listChangedFiles, readHeadCommit, restrictPlanToFiles } from './gitdiff.js'
 import { analyseReachability, formatAttackSurfaceSection } from './reach.js'
+import { chainSignature, detectChains, formatChainSection } from './chain.js'
 import { formatEvidenceProblems, normaliseRelativePath, verifyFindingEvidence } from './verify.js'
 import { REVIEW_STATUSES, clip, nowIso } from './util.js'
 
@@ -167,8 +168,7 @@ function accumulateUsage(entry, event) {
  * Infer audit progress from session events instead of trusting the model's
  * own reports (issue #10). Two signals feed progress automatically:
  * - read files: every file a read-type tool opens is matched against the
- *   audited file list (slice list in shard mode, whole-repo plan in single
- *   mode) and merged into the durable files_read ledger;
+ *   audited file list and merged into the durable files_read ledger;
  * - findings count: re-derived from the store on submit_finding calls.
  * The model's report_progress stays a hint (stage/note text), never the
  * source of truth for coverage numbers.
@@ -221,13 +221,11 @@ export function matchReadFile(entry, rawPath, store) {
   if (!rawPath || typeof rawPath !== 'string') return null
   const value = stripFileUrl(rawPath.trim())
   if (!value) return null
-  // The audited list is resolved lazily and cached on the entry: shard entries
-  // know their slice list, single entries fall back to the whole-repo plan.
+  // The audited list is resolved lazily and cached on the entry: single entries
+  // fall back to the whole-repo plan when the list was not captured at start.
   let audited = entry.auditedList
   if (!Array.isArray(audited)) {
-    if (entry.kind === 'shard') {
-      audited = entry.plan?.shards?.[entry.shardIndex]?.files
-    } else if (entry.kind === 'single') {
+    if (entry.kind === 'single') {
       // Prefer the plan captured at start; only fall back to a fresh walk when
       // it is absent. The async-safe walk is used because matchReadFile runs
       // synchronously inside tool hooks and the sync walker would block here.
@@ -236,7 +234,7 @@ export function matchReadFile(entry, rawPath, store) {
         ?? planShardsSafe(entry.task?.repo_path)?.shards?.[0]?.files
         ?? null
     } else {
-      return null // aggregate sessions reconcile, they do not read for coverage
+      return null // review sessions verify, they do not read for coverage
     }
     if (Array.isArray(audited)) entry.auditedList = audited // cache for later calls
   }
@@ -287,11 +285,13 @@ export function matchReadFile(entry, rawPath, store) {
 /**
  * Read coverage of the audit scope, computed from the inferred read ledger.
  *
- * The agent is never forced to open every file, so this is reported, not
- * enforced: it goes into the run's progress and — when the run is about to be
+ * The agent is never forced to open every file, so this is a measurement, not a
+ * verdict: it goes into the run's progress and — when the run is about to be
  * recorded as "完成" — into the summary line, so an audit that skipped half the
- * repository cannot pass for a clean sweep. Returns null when there is nothing
- * to divide (no audit list, or no read ledger to trust).
+ * repository cannot pass for a clean sweep. `finish()` may additionally hold a
+ * thin manual run as *paused* (the coverage gate), but the numbers here are the
+ * same either way. Returns null when there is nothing to divide (no audit list,
+ * or no read ledger to trust).
  */
 export function coverageSummary(entry) {
   const audited = Array.isArray(entry?.auditedList) ? entry.auditedList : []
@@ -332,6 +332,18 @@ function coverageNote(coverage) {
     ? `，例如 ${coverage.unreadSample.join('、')}${coverage.unreadCount > coverage.unreadSample.length ? ' 等' : ''}`
     : ''
   return `（覆盖率提示：本次只读过 ${coverage.read}/${coverage.total} 个审计范围内文件，约 ${coverage.pct}%；未读 ${coverage.unreadCount} 个${sample}。结论仅覆盖已读部分，如需完整覆盖可再跑一轮全量或增量审计。）`
+}
+
+/**
+ * The note a coverage-gated run carries: it is *paused*, so the wording must
+ * tell the user this is recoverable and what 「继续」 will do.
+ */
+function coverageGateNote(coverage) {
+  if (!coverage) return '已暂停'
+  const sample = coverage.unreadSample.length
+    ? `，例如 ${coverage.unreadSample.join('、')}${coverage.unreadCount > coverage.unreadSample.length ? ' 等' : ''}`
+    : ''
+  return `覆盖不足，已保留进度并暂停：本次只读过 ${coverage.read}/${coverage.total} 个审计范围内文件（约 ${coverage.pct}%），未读 ${coverage.unreadCount} 个${sample}。点击「继续」会让 Agent 接着读这些文件；也可以在设置里关闭「覆盖率闸门」。`
 }
 
 /** Drives audit runs by creating isolated DSH agent sessions. */
@@ -641,13 +653,8 @@ export class AuditRunner {
     if (!entry) return
     if (epoch !== undefined && entry.epoch !== epoch) return
     // A budget/timeout stop is already under way: the agent was told to wrap up
-    // and just finished doing so, so close the run instead of starting a review
-    // or another slice.
+    // and just finished doing so, so close the run instead of starting a review.
     if (entry.stopRequested) {
-      if (entry.kind === 'shard') {
-        void this.onShardIdle(runId)
-        return
-      }
       this.pauseForRecovery(runId, {
         error: entry.stopRequested.error,
         note: `${entry.stopRequested.error ?? '已达运行上限'}；进度与发现已保留，可点击「继续」接着跑`,
@@ -684,20 +691,10 @@ export class AuditRunner {
       })
       return
     }
-    // Sharded audits fan out into worker sessions (one per slice) plus a final
-    // aggregation session; each kind advances the run differently.
-    if (entry.kind === 'shard') {
-      void this.onShardIdle(runId)
-      return
-    }
-    // Issue #4: the review pass closes the whole run; aggregate/single hands
-    // over to it (maybeStartReview decides review vs. finish).
+    // The review pass closes the whole run; a finished audit hands over to it
+    // (maybeStartReview decides review vs. finish).
     if (entry.kind === 'review') {
       this.finish(runId)
-      return
-    }
-    if (entry.kind === 'aggregate') {
-      this.maybeStartReview(runId)
       return
     }
     this.maybeStartReview(runId)
@@ -1071,8 +1068,6 @@ export class AuditRunner {
     // （见后面 single 分支取 plan.shards[0].files），不再据此派发切片会话。
     // 该扫描离开事件循环，避免阻塞 DSH 主机的 web 服务。
     const plan = auditMode === 'prompts' ? await planShardsSafeAsync(task.repo_path) : null
-    // FORCE_SINGLE_SESSION: prompts 模式不再切片，一律走单会话路径。
-    const sharded = false
     const auditUnits = auditMode === 'skill' ? 1 : selectedPrompts.length
     const unitNames = auditMode === 'skill' ? [skill.name] : selectedPrompts.map(prompt => prompt.name)
 
@@ -1128,14 +1123,6 @@ export class AuditRunner {
     // so subagents spawned in-session are contained too.
     this.installReadOnlyGuard()
 
-    // Sharded mode persists every slice up front so coverage survives restarts.
-    let shardRecords = []
-    if (sharded) {
-      for (const shard of plan.shards) {
-        shardRecords.push(this.store.createShard(run.id, taskId, shard))
-      }
-    }
-
     // SCA pre-pass (problem #2 gap): parse dependency manifests and record any
     // known-vulnerable components as pre-confirmed findings. Runs once at start
     // (manifests are typically root-level, so recording once avoids per-shard
@@ -1175,140 +1162,139 @@ export class AuditRunner {
       if (selection.reasoningEffort) agentOptions.reasoningEffort = selection.reasoningEffort
 
       const sessionEnv = { createUserMessage, agents, presets, agentOptions, scaScan, workspaceId }
-      if (sharded) {
-        // Each slice runs in its own fresh session with its own read-file
-        // ledger; the runner advances to the next slice when the session goes
-        // idle, and a final aggregation session stitches cross-slice flows.
-        await this.launchShard(run.id, task, plan, 0, sessionEnv)
-      } else {
-        handle = await agents.create({
-          sessionId,
-          meta: { cwd: task.repo_path, ...(presets ? { agentPreset: presets.defaultId } : {}) },
-          agentOptions: Object.keys(agentOptions).length ? agentOptions : undefined,
-          setup: async agentCtx => {
-            if (presets) await presets.mount(agentCtx)
-            this.applyReadOnlyEnforcement(agentCtx)
-          },
-        })
-        // 会话已创建，挂到对应工作区，避免落到“未分组”。
-        await this.attachSessionToWorkspace(workspaceId, sessionId)
-        this.active.set(run.id, {
-          handle,
-          taskId,
-          sessionId,
-          kind: 'single',
-          assistantText: '',
-          summary: '',
-          cancelRequested: false,
-          pauseRequested: false,
-          retryTimer: null,
-          progressTimer: null,
-          settleTimer: null,
-          heartbeatTimer: null,
-          epoch: 0,
-          idleArms: 0,
-          eventAt: 0,
-          followupAt: 0,
-          startedAt: Date.now(),
-          retries: 0,
-          createUserMessage,
-          error: null,
-          promptNames: unitNames,
-          donePrompts: [],
-          readFiles: new Set(),
-          auditMode,
-          progress: {
-            percent: 5,
-            stage: '初始化',
-            note: '已创建审计会话，等待 Agent 开始',
-            prompt: '',
-            done: 0,
-            total: auditUnits,
-            steps: 0,
-            toolCalls: 0,
-            findings: 0,
-            updatedAt: nowIso(),
-            heartbeatAt: nowIso(),
-            lastEventAt: null,
-            idleSeconds: 0,
-            stalled: false,
-          },
-        })
-        this.sessionRuns.set(sessionId, run.id)
-        this.persistProgress(run.id)
+      handle = await agents.create({
+        sessionId,
+        meta: { cwd: task.repo_path, ...(presets ? { agentPreset: presets.defaultId } : {}) },
+        agentOptions: Object.keys(agentOptions).length ? agentOptions : undefined,
+        setup: async agentCtx => {
+          if (presets) await presets.mount(agentCtx)
+          this.applyReadOnlyEnforcement(agentCtx)
+        },
+      })
+      // 会话已创建，挂到对应工作区，避免落到“未分组”。
+      await this.attachSessionToWorkspace(workspaceId, sessionId)
+      this.active.set(run.id, {
+        handle,
+        taskId,
+        sessionId,
+        kind: 'single',
+        // The review pass is handed over from this entry and needs the task and
+        // the session factory (agents/presets/agentOptions/workspaceId) to open
+        // its own session. Without them the handover threw a TypeError and the
+        // whole run was reported as failed even though the audit had succeeded.
+        task,
+        sessionEnv,
+        assistantText: '',
+        summary: '',
+        cancelRequested: false,
+        pauseRequested: false,
+        retryTimer: null,
+        progressTimer: null,
+        settleTimer: null,
+        heartbeatTimer: null,
+        epoch: 0,
+        idleArms: 0,
+        eventAt: 0,
+        followupAt: 0,
+        startedAt: Date.now(),
+        retries: 0,
+        createUserMessage,
+        error: null,
+        promptNames: unitNames,
+        donePrompts: [],
+        readFiles: new Set(),
+        auditMode,
+        progress: {
+          percent: 5,
+          stage: '初始化',
+          note: '已创建审计会话，等待 Agent 开始',
+          prompt: '',
+          done: 0,
+          total: auditUnits,
+          steps: 0,
+          toolCalls: 0,
+          findings: 0,
+          updatedAt: nowIso(),
+          heartbeatAt: nowIso(),
+          lastEventAt: null,
+          idleSeconds: 0,
+          stalled: false,
+        },
+      })
+      this.sessionRuns.set(sessionId, run.id)
+      this.persistProgress(run.id)
 
-        // Skill mode prefers a native `/skill-name` invocation. Re-mirror first
-        // when the mirror is missing (e.g. uninstalled via the DSH skill center),
-        // otherwise the prompt has to carry the whole skill text inline.
-        const skillMirror = auditMode === 'skill' ? this.ensureSkillMirror(skill) : null
-        // Static-analysis leads for the single-session path: scan the whole
-        // audited file list. Degradation mirrors the shard path — scan errors
-        // cost the prompt its lead section, never the audit itself.
-        let repoSignals = null
-        let repoSummary = null
-        let attackSurface = null
-        if (auditMode !== 'skill') {
+      // Skill mode prefers a native `/skill-name` invocation. Re-mirror first
+      // when the mirror is missing (e.g. uninstalled via the DSH skill center),
+      // otherwise the prompt has to carry the whole skill text inline.
+      const skillMirror = auditMode === 'skill' ? this.ensureSkillMirror(skill) : null
+      // Static-analysis leads for the single-session path: scan the whole
+      // audited file list. Degradation mirrors the shard path — scan errors
+      // cost the prompt its lead section, never the audit itself.
+      let repoSignals = null
+      let repoSummary = null
+      let attackSurface = null
+      if (auditMode !== 'skill') {
+        try {
+          // Single-session audit covers the whole repository, so the static
+          // signal scan must see every file. planShards may still return a
+          // 'sharded' plan for large repos; flatten every shard's file list
+          // (dedup) so no module is dropped from the scan. In incremental mode
+          // `scopedPlan` already holds only the changed files.
+          const planned = scopedPlan ?? plan ?? (await planShardsSafeAsync(task.repo_path))
+          const fileList = planned
+            ? [...new Set((planned.shards ?? []).flatMap(shard => shard.files ?? []))]
+            : []
+          // Reachability (problem #5): build the entry-point map and a
+          // name-based call graph over the same file list, so every signal
+          // can be bucketed by whether an HTTP route can actually reach it.
+          // A parse failure here only costs the labels, never the audit.
           try {
-            // Single-session audit covers the whole repository, so the static
-            // signal scan must see every file. planShards may still return a
-            // 'sharded' plan for large repos; flatten every shard's file list
-            // (dedup) so no module is dropped from the scan. In incremental mode
-            // `scopedPlan` already holds only the changed files.
-            const planned = scopedPlan ?? plan ?? (await planShardsSafeAsync(task.repo_path))
-            const fileList = planned
-              ? [...new Set((planned.shards ?? []).flatMap(shard => shard.files ?? []))]
-              : []
-            // Reachability (problem #5): build the entry-point map and a
-            // name-based call graph over the same file list, so every signal
-            // can be bucketed by whether an HTTP route can actually reach it.
-            // A parse failure here only costs the labels, never the audit.
-            try {
-              attackSurface = analyseReachability(task.repo_path, fileList)
-            } catch {
-              attackSurface = null
-            }
-            repoSignals = (await scanRepositorySignalsAsync(task.repo_path, fileList, { analysis: attackSurface })).signals
-            // Structure summary (problem #A): file count, module sizes, entry
-            // files, tech stack — so the agent starts with an attack-surface
-            // map instead of blind glob exploration. Incremental runs still get
-            // the whole-repo map for orientation; the scope section above already
-            // says which files are in play.
-            repoSummary = buildRepoSummary(plan ?? planned, task.repo_path, scaScan?.manifests ?? [])
-            // Coverage台账: persist the planned file list on the run so reports
-            // can compute real audit coverage, and cache it on the entry so
-            // matchReadFile (sync, inside tool hooks) never re-walks the repo.
-            const entryNow = this.active.get(run.id)
-            if (entryNow) entryNow.auditedList = fileList
-            try { this.store.updateRun(run.id, { files: fileList }) } catch { /* ignore */ }
+            attackSurface = analyseReachability(task.repo_path, fileList)
           } catch {
-            repoSignals = null
+            attackSurface = null
           }
+          repoSignals = (await scanRepositorySignalsAsync(task.repo_path, fileList, { analysis: attackSurface })).signals
+          // Structure summary (problem #A): file count, module sizes, entry
+          // files, tech stack — so the agent starts with an attack-surface
+          // map instead of blind glob exploration. Incremental runs still get
+          // the whole-repo map for orientation; the scope section above already
+          // says which files are in play.
+          repoSummary = buildRepoSummary(plan ?? planned, task.repo_path, scaScan?.manifests ?? [])
+          // Coverage台账: persist the planned file list on the run so reports
+          // can compute real audit coverage, and cache it on the entry so
+          // matchReadFile (sync, inside tool hooks) never re-walks the repo.
+          const entryNow = this.active.get(run.id)
+          if (entryNow) entryNow.auditedList = fileList
+          try { this.store.updateRun(run.id, { files: fileList }) } catch { /* ignore */ }
+        } catch {
+          repoSignals = null
         }
-        const message = createUserMessage({
-          content: [{
-            type: 'text',
-            text: auditMode === 'skill'
-              ? buildSkillAuditPrompt(task, skill, skillMirror)
-              : buildAuditPrompt(task, selectedPrompts, repoSignals, scaScan, repoSummary, { history, scope, attackSurface }),
-          }],
-          source: { kind: 'user' },
-        })
-        const entryRef = this.active.get(run.id)
-        if (entryRef) {
-          entryRef.followupAt = Date.now()
-          this.startHeartbeat(run.id)
-        }
-        const queued = handle.agent.followup(message)
-        if (queued && typeof queued.then === 'function') {
-          queued.catch(followupError => {
-            const pending = this.active.get(run.id)
-            if (!pending) return
-            pending.error = String(followupError?.message ?? followupError)
-            this.scheduleRetry(run.id, pending.error)
-          })
-        }
-        if (entryRef) this.watchIdle(run.id)
       }
+      const message = createUserMessage({
+        content: [{
+          type: 'text',
+          text: auditMode === 'skill'
+            ? buildSkillAuditPrompt(task, skill, skillMirror)
+            : buildAuditPrompt(task, selectedPrompts, repoSignals, scaScan, repoSummary, { history, scope, attackSurface }),
+        }],
+        source: { kind: 'user' },
+      })
+      const entryRef = this.active.get(run.id)
+      if (entryRef) {
+        entryRef.followupAt = Date.now()
+        this.startHeartbeat(run.id)
+      }
+      const queued = handle.agent.followup(message)
+      if (queued && typeof queued.then === 'function') {
+        queued.catch(followupError => {
+          const pending = this.active.get(run.id)
+          if (!pending) return
+          pending.error = String(followupError?.message ?? followupError)
+          this.scheduleRetry(run.id, pending.error)
+        })
+      }
+      if (entryRef) this.watchIdle(run.id)
     } catch (error) {
       // Drop any half-initialized entry so later runs are not blocked.
       const partial = this.active.get(run.id)
@@ -1325,14 +1311,13 @@ export class AuditRunner {
           // ignore
         }
       }
-      // A slice run that dies while starting must not leave slices "running".
-      if (shardRecords.length > 0) {
-        this.closeShardRecords(run.id, {
-          runningStatus: 'failed',
-          pendingStatus: 'cancelled',
-          note: String(error?.message ?? error),
-        })
-      }
+      // Any legacy slice rows left over from an older sharded run must not stay
+      // "running" if this start dies halfway.
+      this.closeShardRecords(run.id, {
+        runningStatus: 'failed',
+        pendingStatus: 'cancelled',
+        note: String(error?.message ?? error),
+      })
       this.store.updateRun(run.id, {
         status: 'failed',
         finished_at: nowIso(),
@@ -1356,7 +1341,7 @@ export class AuditRunner {
     return this.store.getRun(run.id)
   }
 
-  // ------------------------------------------------------------ shard mode
+  // ------------------------------------------- legacy shard record cleanup
 
   /**
    * Mark the shards of a run that never finished. Used when the run dies, is
@@ -1375,358 +1360,35 @@ export class AuditRunner {
     }
   }
 
-  /** Snapshot every shard as a compact array for progress reporting. */
-  shardProgress(runId) {
-    return this.store.listShards(runId).map(shard => ({
-      id: shard.id,
-      name: shard.name,
-      path: shard.path,
-      status: shard.status,
-      fileCount: shard.file_count,
-      readCount: shard.files_read.length,
-      index: shard.index,
-    }))
-  }
-
   /**
-   * Launch one slice of a sharded audit: its own agent session, its own working
-   * memory (the slice file list) and its own read-file ledger.
+   * Whether a run should be held as *paused* because it finished without
+   * opening most of its audit scope.
+   *
+   * The gate exists so a thin audit cannot be recorded as a clean sweep; 「继续」
+   * then sends the agent back for the unread files. Three deliberate limits keep
+   * it from becoming a trap:
+   *  - it fires at most once per run — an agent that still does not read them
+   *    after being asked once has made its call;
+   *  - it never applies to scheduled tasks, where pausing would silently stop
+   *    the schedule instead of just flagging a thin report;
+   *  - it never overrides a cancel, a failure or an explicit pause.
    */
-  async launchShard(runId, task, plan, shardIndex, sessionEnv, { doneOverride, knownShards } = {}) {
-    // Callers that already listed the run's shards (e.g. the completion handler
-    // computing the completed count) pass them in to avoid a second identical
-    // query for the same run back-to-back.
-    const shards = knownShards ?? this.store.listShards(runId)
-    const record = shards.find(shard => shard.index === shardIndex) ?? shards[shardIndex]
-    if (!record) throw new Error(`切片 ${shardIndex + 1} 不存在，无法启动审计`)
-
-    const prompts = (task.prompt_ids ?? [])
-      .map(id => this.store.getPrompt(id))
-      .filter(prompt => prompt && prompt.enabled !== false)
-
-    const { createUserMessage, agents, presets, agentOptions, workspaceId } = sessionEnv
-    const sessionId = randomUUID()
-    const handle = await agents.create({
-      sessionId,
-      meta: {
-        cwd: task.repo_path,
-        ...(presets ? { agentPreset: presets.defaultId } : {}),
-      },
-      agentOptions: Object.keys(agentOptions).length ? agentOptions : undefined,
-      setup: async agentCtx => {
-        if (presets) await presets.mount(agentCtx)
-        this.applyReadOnlyEnforcement(agentCtx)
-      },
-    })
-    // 每个切片会话创建后同样挂到工作区，保证切片审计的会话也归组正确。
-    await this.attachSessionToWorkspace(workspaceId, sessionId)
-
-    const doneCount = doneOverride ?? shards.filter(shard => shard.status === 'completed').length
-    const entry = {
-      handle,
-      taskId: task.id,
-      sessionId,
-      kind: 'shard',
-      shardId: record.id,
-      shardIndex,
-      plan,
-      sessionEnv,
-      task,
-      assistantText: '',
-      summary: '',
-      cancelRequested: false,
-      pauseRequested: false,
-      retryTimer: null,
-      progressTimer: null,
-      settleTimer: null,
-      heartbeatTimer: null,
-      epoch: 0,
-      idleArms: 0,
-      eventAt: 0,
-      followupAt: 0,
-      startedAt: Date.now(),
-      retries: 0,
-      createUserMessage,
-      error: null,
-      promptNames: prompts.map(prompt => prompt.name),
-      donePrompts: [],
-      readFiles: new Set(),
-      auditMode: 'prompts',
-      progress: {
-        percent: Math.max(5, Math.round(5 + (doneCount / Math.max(shards.length, 1)) * 85)),
-        stage: '切片审计',
-        note: `开始审计切片 ${shardIndex + 1}/${shards.length}：${record.name}`,
-        prompt: record.name,
-        done: doneCount,
-        total: shards.length,
-        steps: 0,
-        toolCalls: 0,
-        findings: this.store.countFindingsForRun(runId),
-        updatedAt: nowIso(),
-        heartbeatAt: nowIso(),
-        lastEventAt: null,
-        idleSeconds: 0,
-        stalled: false,
-        shards: this.shardProgress(runId),
-      },
-    }
-
-    this.active.set(runId, entry)
-    this.sessionRuns.set(sessionId, runId)
-    this.store.updateShard(record.id, { status: 'running', session_id: sessionId, started_at: nowIso() })
-    entry.progress.shards = this.shardProgress(runId)
-    this.persistProgress(runId)
-
-    const workspace = buildShardWorkspaceInfo(plan, plan.shards[shardIndex] ?? {
-      index: shardIndex,
-      name: record.name,
-      path: record.path,
-      fileCount: record.file_count,
-      files: record.files,
-    })
-    // Static-analysis leads (problem #2): scan just this shard's files so the
-    // prompt opens with concrete suspicious locations. A scan failure must
-    // never block the audit — degrade to no signals.
-    let shardSignals = null
-    let shardSurface = null
-    try {
-      // Reachability is built over the whole repository, not just the shard: an
-      // entry point in another module is exactly what makes a sink in this
-      // shard reachable, and the call graph crosses module boundaries.
-      const graphFiles = sessionEnv?.auditedFiles?.length
-        ? sessionEnv.auditedFiles
-        : [...new Set((plan?.shards ?? []).flatMap(item => item.files ?? []))]
-      shardSurface = analyseReachability(task.repo_path, graphFiles.length ? graphFiles : (record.files ?? []))
-      shardSignals = (await scanRepositorySignalsAsync(task.repo_path, record.files ?? [], { analysis: shardSurface })).signals
-    } catch {
-      shardSignals = null
-      shardSurface = null
-    }
-    // SCA leads belong only to the shard that actually holds a dependency
-    // manifest (usually the root shard); injecting them elsewhere just repeats
-    // the same table across sessions.
-    const SCA_MANIFESTS = ['package-lock.json', 'package.json', 'pom.xml', 'go.mod', 'requirements.txt']
-    const shardHasManifest = (record.files ?? []).some(f => SCA_MANIFESTS.includes(String(f).replaceAll('\\', '/').split('/').pop()))
-    const shardSca = shardHasManifest ? (sessionEnv?.scaScan ?? null) : null
-    const message = createUserMessage({
-      content: [{
-        type: 'text',
-        text: buildShardAuditPrompt(task, record, workspace, prompts, shardSignals, shardSca, { attackSurface: shardSurface }),
-      }],
-      source: { kind: 'user' },
-    })
-
-    entry.followupAt = Date.now()
-    this.startHeartbeat(runId)
-    const queued = handle.agent.followup(message)
-    if (queued && typeof queued.then === 'function') {
-      queued.catch(followupError => {
-        const pending = this.active.get(runId)
-        if (!pending) return
-        pending.error = String(followupError?.message ?? followupError)
-        this.scheduleRetry(runId, pending.error)
-      })
-    }
-    this.watchIdle(runId)
-    return entry
+  shouldGateCoverage(entry, coverage, { paused = false, cancelled = false, failure = null } = {}) {
+    if (paused || cancelled || entry.cancelRequested || failure) return false
+    if (entry.coverageGateApplied) return false
+    if (!coverage?.low) return false
+    if (this.store.getSetting('coverageGateEnabled', this.config?.coverageGateEnabled ?? true) === false) return false
+    // Read the task fresh: `entry.task` is a snapshot taken when the run started,
+    // and the schedule may have been edited since (a task switched to cron must
+    // not be paused by a stale 'manual').
+    const task = (entry.taskId ? this.store.getTask(entry.taskId) : null) ?? entry.task ?? null
+    return (task?.schedule_type ?? 'manual') === 'manual'
   }
 
   /**
-   * The current slice went idle: persist its result, then move on to the next
-   * slice or, once every slice is done, to the cross-slice aggregation session.
-   */
-  async onShardIdle(runId) {
-    const entry = this.active.get(runId)
-    if (!entry || entry.kind !== 'shard') return
-    const shard = this.store.getShard(entry.shardId)
-    if (!shard) {
-      this.finish(runId, { error: '切片记录已丢失，无法继续审计' })
-      return
-    }
-
-    if (entry.error) {
-      this.scheduleRetry(runId, entry.error)
-      return
-    }
-
-    // The run is being stopped (budget/timeout): record what this slice found
-    // and close the run instead of starting the next slice or the aggregation.
-    const stoppingForBudget = Boolean(entry.stopRequested)
-
-    const summary = clip(entry.summary || entry.assistantText, 4000)
-    this.store.updateShard(shard.id, {
-      status: 'completed',
-      summary,
-      finished_at: nowIso(),
-      error: null,
-    })
-    // Issue #10: persist whatever the slice session auto-inferred before the
-    // entry is torn down, so the durable ledger never loses late reads.
-    if (entry.readFiles instanceof Set && entry.readFiles.size > 0) {
-      try {
-        const merged = [...new Set([...shard.files_read, ...entry.readFiles])]
-        this.store.updateShard(shard.id, { files_read: merged })
-      } catch {
-        // ignore
-      }
-    }
-    const run = this.store.getRun(runId)
-    if (run?.trajectory_path) {
-      try {
-        appendFileSync(
-          run.trajectory_path,
-          `${JSON.stringify({
-            sessionId: entry.sessionId,
-            time: nowIso(),
-            type: 'audit/shard-end',
-            data: { shard: shard.name, index: shard.index, summary: clip(summary, 1500) },
-          })}\n`,
-        )
-      } catch {
-        // ignore
-      }
-    }
-
-    // Budget/timeout stop: this slice is recorded, but the run must end here
-    // rather than launch the next slice or the aggregation session. Finish
-    // before the entry is torn down so finish() still finds it in `active`.
-    if (stoppingForBudget) {
-      this.pauseForRecovery(runId, {
-        error: entry.stopRequested?.error,
-        note: `${entry.stopRequested?.error ?? '已达运行上限'}；已完成的切片结果已保留，可点击「继续」接着跑`,
-      })
-      return
-    }
-
-    this.clearRunTimers(entry)
-    this.active.delete(runId)
-    this.sessionRuns.delete(entry.sessionId)
-    this.retainSession(entry, entry.task, run)
-
-    const nextIndex = entry.shardIndex + 1
-    const remaining = this.store.listShards(runId)
-    const completedCount = remaining.filter(shard => shard.status === 'completed').length
-    if (nextIndex < remaining.length) {
-      try {
-        await this.launchShard(runId, entry.task, entry.plan, nextIndex, entry.sessionEnv, {
-          doneOverride: completedCount,
-          knownShards: remaining,
-        })
-      } catch (error) {
-        this.finish(runId, { error: String(error?.message ?? error) })
-      }
-      return
-    }
-
-    try {
-      await this.startAggregation(runId, entry.task, entry.plan, entry.sessionEnv)
-    } catch (error) {
-      this.finish(runId, { error: String(error?.message ?? error) })
-    }
-  }
-
-  /**
-   * All slices are audited. Run one last session that only reconciles what the
-   * slice sessions could not see: cross-slice taint flows and shared guards.
-   */
-  async startAggregation(runId, task, plan, sessionEnv) {
-    const run = this.store.getRun(runId)
-    if (!run) return
-    const shards = this.store.listShards(runId)
-    const findings = this.store.listFindings({ taskId: run.task_id, runId })
-
-    const { createUserMessage, agents, presets, agentOptions, workspaceId } = sessionEnv
-    const sessionId = randomUUID()
-    const handle = await agents.create({
-      sessionId,
-      meta: {
-        cwd: task.repo_path,
-        ...(presets ? { agentPreset: presets.defaultId } : {}),
-      },
-      agentOptions: Object.keys(agentOptions).length ? agentOptions : undefined,
-      setup: async agentCtx => {
-        if (presets) await presets.mount(agentCtx)
-        this.applyReadOnlyEnforcement(agentCtx)
-      },
-    })
-    // 聚合会话同样挂到工作区。
-    await this.attachSessionToWorkspace(workspaceId, sessionId)
-
-    const entry = {
-      handle,
-      taskId: task.id,
-      sessionId,
-      kind: 'aggregate',
-      plan,
-      sessionEnv,
-      task,
-      assistantText: '',
-      summary: '',
-      cancelRequested: false,
-      pauseRequested: false,
-      retryTimer: null,
-      progressTimer: null,
-      settleTimer: null,
-      heartbeatTimer: null,
-      epoch: 0,
-      idleArms: 0,
-      eventAt: 0,
-      followupAt: 0,
-      startedAt: Date.now(),
-      retries: 0,
-      createUserMessage,
-      error: null,
-      promptNames: [],
-      donePrompts: [],
-      readFiles: new Set(),
-      auditMode: 'prompts',
-      progress: {
-        percent: 95,
-        stage: '跨切片汇聚',
-        note: '全部切片已完成，正在核对跨切片污点流',
-        prompt: '',
-        done: shards.length,
-        total: shards.length,
-        steps: 0,
-        toolCalls: 0,
-        findings: this.store.countFindingsForRun(runId),
-        updatedAt: nowIso(),
-        heartbeatAt: nowIso(),
-        lastEventAt: null,
-        idleSeconds: 0,
-        stalled: false,
-        shards: this.shardProgress(runId),
-      },
-    }
-
-    this.active.set(runId, entry)
-    this.sessionRuns.set(sessionId, runId)
-    this.persistProgress(runId)
-
-    const message = createUserMessage({
-      content: [{ type: 'text', text: buildAggregatePrompt(task, plan, shards, findings) }],
-      source: { kind: 'user' },
-    })
-
-    entry.followupAt = Date.now()
-    this.startHeartbeat(runId)
-    const queued = handle.agent.followup(message)
-    if (queued && typeof queued.then === 'function') {
-      queued.catch(followupError => {
-        const pending = this.active.get(runId)
-        if (!pending) return
-        pending.error = String(followupError?.message ?? followupError)
-        this.scheduleRetry(runId, pending.error)
-      })
-    }
-    this.watchIdle(runId)
-    return entry
-  }
-
-  /**
-   * Issue #4: after the audit proper completes (aggregate or single), hand the
-   * run over to an independent review pass that verifies each finding from a
-   * fresh session before anything reaches the final report.
+   * Issue #4: after the audit proper completes, hand the run over to an
+   * independent review pass that verifies each finding from a fresh session
+   * before anything reaches the final report.
    */
   async maybeStartReview(runId) {
     const sourceEntry = this.active.get(runId)
@@ -1734,8 +1396,34 @@ export class AuditRunner {
       this.finish(runId)
       return
     }
+    // Coverage gate, first half: the audit phase hands over to review without
+    // ever calling finish(), so the gate has to be decided here — otherwise a
+    // thin run would sail into review and be reported as complete. Pausing at
+    // this point keeps the *audit* session (whose 「继续」 asks the agent to read
+    // the files it skipped), which is exactly the behaviour the gate promises.
+    const coverage = coverageSummary(sourceEntry)
+    if (this.shouldGateCoverage(sourceEntry, coverage)) {
+      // Hand straight to finish(): it re-evaluates the same gate and produces the
+      // paused record, the 覆盖不足 stage and the recovery note in one place.
+      this.finish(runId)
+      return
+    }
     const enabled = this.store.getSetting('findingReviewEnabled', this.config?.findingReviewEnabled ?? true)
     const run = this.store.getRun(runId)
+    // Combination chains are nominated from *all* of this run's findings (SCA
+    // included: "vulnerable dependency" + "reachable sink" is itself a chain),
+    // then persisted before the review session so the reviewer can answer with
+    // real chain ids. This runs even when the review pass is disabled: the
+    // report can still show the pairs as unverified candidates, which is more
+    // useful than losing them because nobody was going to re-check them.
+    let chains = []
+    if (run) {
+      try {
+        chains = this.nominateChains(runId, run)
+      } catch (chainError) {
+        this.log?.(`组合利用链生成失败，已跳过：${String(chainError?.message ?? chainError)}`)
+      }
+    }
     // Deterministic findings (dependency/SCA matches, pre-marked 'confirmed') do
     // not need an LLM reverse-check; exclude them so the review session only
     // spends passes on source-derived findings that can actually be wrong.
@@ -1747,7 +1435,7 @@ export class AuditRunner {
       return
     }
     try {
-      await this.startReview(runId, sourceEntry, findings)
+      await this.startReview(runId, sourceEntry, findings, chains)
     } catch (reviewError) {
       // A failed review handover must not lose the audit result: finish with
       // the audit outcome and surface the review failure as a note.
@@ -1755,7 +1443,41 @@ export class AuditRunner {
     }
   }
 
-  async startReview(runId, sourceEntry, findings) {
+  /**
+   * Nominate and persist combination chains for one run.
+   *
+   * Deliberately non-fatal: a chain is an extra lens on the findings, never a
+   * precondition for delivering them, so any failure here degrades to "no
+   * chains" instead of failing the run.
+   */
+  nominateChains(runId, run) {
+    if (!run) return []
+    const findings = this.store.listFindings({ taskId: run.task_id, runId })
+    const nominated = detectChains(findings)
+    if (nominated.length === 0) return []
+    const stored = []
+    for (const chain of nominated) {
+      const { chain: record } = this.store.addChain(run.task_id, {
+        run_id: runId,
+        signature: chainSignature(chain.kind, chain.members),
+        kind: chain.kind,
+        title: chain.title,
+        severity: chain.severity,
+        members: chain.members,
+        rationale: chain.rationale,
+        verify: chain.verify,
+      })
+      if (record) stored.push(record)
+    }
+    const entry = this.active.get(runId)
+    if (entry) {
+      entry.progress.chains = stored.length
+      this.persistProgress(runId)
+    }
+    return stored
+  }
+
+  async startReview(runId, sourceEntry, findings, chains = []) {
     const { createUserMessage, agents, presets, agentOptions, workspaceId } = sourceEntry.sessionEnv
     const sessionId = randomUUID()
     const handle = await agents.create({
@@ -1801,16 +1523,27 @@ export class AuditRunner {
       donePrompts: [],
       readFiles: sourceEntry.readFiles instanceof Set ? sourceEntry.readFiles : new Set(),
       auditMode: sourceEntry.auditMode ?? 'prompts',
+      chains,
       progress: {
         percent: Math.max(sourceEntry.progress?.percent ?? 90, 90),
         stage: '二次复核',
-        note: `正在对 ${findings.length} 条发现做独立复核`,
+        note: chains.length > 0
+          ? `正在对 ${findings.length} 条发现做独立复核，并判断 ${chains.length} 条候选组合链`
+          : `正在对 ${findings.length} 条发现做独立复核`,
         prompt: '',
         done: 0,
         total: findings.length,
         steps: 0,
         toolCalls: 0,
         findings: this.store.countFindingsForRun(runId),
+        // The review phase has no audit scope of its own; carry the audit
+        // phase's measured coverage forward so the run record keeps showing
+        // "read 12/40" instead of blanking to null when the review finishes.
+        coveragePct: sourceEntry.progress?.coveragePct ?? null,
+        coverageRead: sourceEntry.progress?.coverageRead ?? null,
+        coverageTotal: sourceEntry.progress?.coverageTotal ?? null,
+        coverageLow: sourceEntry.progress?.coverageLow ?? null,
+        unreadFiles: sourceEntry.progress?.unreadFiles ?? [],
         updatedAt: nowIso(),
         heartbeatAt: nowIso(),
         lastEventAt: null,
@@ -1824,7 +1557,7 @@ export class AuditRunner {
     this.persistProgress(runId)
 
     const message = createUserMessage({
-      content: [{ type: 'text', text: buildReviewPrompt(sourceEntry.task, findings) }],
+      content: [{ type: 'text', text: buildReviewPrompt(sourceEntry.task, findings, chains) }],
       source: { kind: 'user' },
     })
 
@@ -1841,62 +1574,6 @@ export class AuditRunner {
     }
     this.watchIdle(runId)
     return entry
-  }
-
-  /**
-   * Record the files a slice session has finished reading. This is the durable
-   * coverage ledger: without it a run cannot say which files were audited.
-   */
-  reportFiles(context, input) {
-    const entry = this.active.get(context?.runId)
-    if (!entry || entry.kind !== 'shard') {
-      throw new Error('只有切片审计会话需要上报已读文件清单')
-    }
-    const shard = this.store.getShard(entry.shardId)
-    if (!shard) throw new Error('切片记录已丢失，无法记录已读文件')
-
-    const raw = Array.isArray(input?.files)
-      ? input.files
-      : String(input?.files ?? '').split(/[\n,;，；]/)
-    // Issue #10: reconcile the model's report with the auto-inferred ledger.
-    // Paths are normalised the same way as matchReadFile; anything outside
-    // this slice's audit list is rejected instead of silently inflating
-    // coverage (the model can only read-list what it actually read).
-    const sliceFiles = new Set(
-      (entry.plan?.shards?.[entry.shardIndex]?.files ?? []).map(file => normaliseRelativePath(file)),
-    )
-    const rejected = []
-    const reported = []
-    for (const item of raw) {
-      const value = normaliseRelativePath(stripFileUrl(String(item ?? '')))
-      if (!value) continue
-      if (sliceFiles.size && !sliceFiles.has(value)) {
-        rejected.push(value)
-        continue
-      }
-      if (!reported.includes(value)) reported.push(value)
-    }
-    if (reported.length === 0 && rejected.length === 0) throw new Error('请提供至少一个已读文件路径')
-
-    const merged = [...new Set([...shard.files_read, ...reported])]
-    for (const path of reported) entry.readFiles.add(path)
-    entry.progress.readFiles = entry.readFiles.size
-    this.store.updateShard(shard.id, { files_read: merged })
-    entry.progress.shards = this.shardProgress(context.runId)
-    const skippedNote = rejected.length
-      ? `（忽略 ${rejected.length} 个不在本切片清单内的路径）`
-      : ''
-    entry.progress.note = clip(input?.note, 200)
-      || `已记录 ${merged.length}/${shard.file_count} 个已读文件${skippedNote}`
-    this.touchProgress(context.runId)
-    return {
-      ok: true,
-      shard: shard.name,
-      recorded: reported.length,
-      rejected: rejected.length,
-      readCount: merged.length,
-      fileCount: shard.file_count,
-    }
   }
 
   /**
@@ -1983,7 +1660,9 @@ export class AuditRunner {
     entry.budgetStartedAt = Date.now()
     entry.followupAt = Date.now()
     entry.progress.stage = '继续审计'
-    entry.progress.note = '已从暂停点继续，等待 Agent 恢复工作'
+    entry.progress.note = entry.coverageGateApplied
+      ? '覆盖率不足，已继续：请接着读审计范围内还没读过的文件'
+      : '已从暂停点继续，等待 Agent 恢复工作'
     entry.progress.updatedAt = nowIso()
     entry.progress.stalled = false
     entry.progress.idleSeconds = 0
@@ -1991,11 +1670,16 @@ export class AuditRunner {
     this.store.updateTask(entry.taskId, { status: 'running' })
     this.startHeartbeat(runId)
     try {
+      // A run resumed after the coverage gate gets a targeted instruction: the
+      // generic "keep going" wording would let it summarise again without
+      // opening the files it skipped.
+      const coverage = entry.coverageGateApplied ? coverageSummary(entry) : null
+      const text = coverage && coverage.unreadCount > 0
+        ? `继续。上一次运行因为覆盖率不足被暂停：审计范围内还有 ${coverage.unreadCount} 个文件没有被读取（例如 ${coverage.unreadSample.join('、')}）。`
+          + '请先把这些文件真正打开读过，再补充遗漏的发现；不要只是重新总结一遍。'
+        : '继续。上一次审计被中断（暂停或外部故障），请从中断处继续完成剩余的审计工作，不要重复已经完成的部分。'
       const queued = entry.handle.agent.followup(entry.createUserMessage({
-        content: [{
-          type: 'text',
-          text: '继续。上一次审计被中断（暂停或外部故障），请从中断处继续完成剩余的审计工作，不要重复已经完成的部分。',
-        }],
+        content: [{ type: 'text', text }],
         source: { kind: 'user' },
       }))
       if (queued && typeof queued.then === 'function') {
@@ -2127,6 +1811,10 @@ export class AuditRunner {
       // resumed audit keeps its coverage rather than starting from zero.
       readFiles: new Set(Array.isArray(run.files_read) ? run.files_read : []),
       auditedList: Array.isArray(run.files) && run.files.length ? run.files : undefined,
+      // The gate fires at most once per run; after a restart the marker only
+      // survives in the persisted progress, so seed it back or a resumed run
+      // would be paused again for the same shortfall it was already told about.
+      coverageGateApplied: Boolean(baseProgress.coverageGateApplied),
       auditMode,
       progress: {
         percent: Number.isFinite(baseProgress.percent) ? baseProgress.percent : 5,
@@ -2142,6 +1830,8 @@ export class AuditRunner {
         tokensIn: baseProgress.tokensIn ?? 0,
         tokensOut: baseProgress.tokensOut ?? 0,
         estCostUsd: baseProgress.estCostUsd ?? 0,
+        // Carried so the marker survives the progress rewrite in continueRun().
+        coverageGateApplied: Boolean(baseProgress.coverageGateApplied),
         updatedAt: nowIso(),
         heartbeatAt: nowIso(),
         lastEventAt: null,
@@ -2425,31 +2115,21 @@ export class AuditRunner {
 
   /**
    * Merge auto-detected read files into the coverage ledger (issue #10).
-   * Mirrors reportFiles' dedup/persist path but is driven by session events,
-   * so coverage no longer depends on the model voluntarily calling
-   * code_audit_report_files. No-ops silently for paths outside the audit
-   * list (call chains legitimately reach outside the slice).
+   * Driven by session events, so coverage reflects what the agent actually
+   * opened rather than what it claimed. Paths outside the audit list are
+   * already filtered by matchReadFile.
    */
   recordReadFiles(runId, entry, relativePaths) {
     const fresh = relativePaths.filter(path => !entry.readFiles.has(path))
     if (fresh.length === 0) return
     for (const path of fresh) entry.readFiles.add(path)
     try {
-      if (entry.kind === 'shard' && entry.shardId) {
-        const shard = this.store.getShard(entry.shardId)
-        if (shard) {
-          const merged = [...new Set([...shard.files_read, ...fresh])]
-          this.store.updateShard(shard.id, { files_read: merged })
-          entry.progress.shards = this.shardProgress(runId)
-        }
-      }
       entry.progress.readFiles = entry.readFiles.size
       // Persist the read ledger so reports can compute real audit coverage and
       // the unread-file list even after the process restarts.
       try { this.store.updateRun(runId, { files_read: [...entry.readFiles] }) } catch { /* ignore */ }
-      // Issue #10: let the inferred coverage push the single-mode percent
-      // forward even when the model never reports progress. Shard mode keeps
-      // its slice-completion formula (done advances in onShardIdle).
+      // Let the inferred coverage push the percent forward even when the model
+      // never reports progress.
       if (entry.kind === 'single') {
         const total = entry.auditedList?.length
         if (Number.isInteger(total) && total > 0) {
@@ -2482,33 +2162,6 @@ export class AuditRunner {
       : undefined
     const matched = exactMatched
     const label = exactMatched || fuzzyMatched || rawName
-
-    // In shard mode the unit is the slice, not the vulnerability type: the same
-    // type list runs inside every slice, so done/total must not be rewritten by
-    // per-type reports.
-    if (entry.kind === 'shard' || entry.kind === 'aggregate') {
-      const done = input.status === 'done'
-      if (done && label && !entry.donePrompts.includes(label)) entry.donePrompts.push(label)
-      progress.prompt = entry.kind === 'shard' ? progress.prompt || '' : ''
-      progress.stage = entry.kind === 'shard' ? '切片审计' : '跨切片汇聚'
-      progress.note = clip(input.note, 200) ||
-        (entry.kind === 'shard'
-          ? (done ? `已完成：${label}` : `正在审计：${label}`)
-          : '正在核对跨切片污点流')
-      const base = entry.kind === 'shard'
-        ? 5 + Math.round(((progress.done ?? 0) / Math.max(progress.total, 1)) * 88)
-        : 95
-      progress.percent = Math.max(progress.percent ?? 0, Math.min(entry.kind === 'shard' ? 93 : 99, base))
-      progress.updatedAt = nowIso()
-      this.persistProgress(context.runId)
-      return {
-        percent: progress.percent,
-        done: progress.done,
-        total: progress.total,
-        stage: progress.stage,
-        note: progress.note,
-      }
-    }
 
     if (input.status === 'done') {
       if (matched && !entry.donePrompts.includes(matched)) entry.donePrompts.push(matched)
@@ -2614,8 +2267,6 @@ export class AuditRunner {
       isSubagent: !this.sessionRuns.has(sessionId),
       closed: false,
       runStatus: run.status,
-      shardId: entry?.kind === 'shard' ? entry.shardId : undefined,
-      shardName: entry?.kind === 'shard' ? entry.progress?.prompt || '' : undefined,
     }
   }
 
@@ -2662,20 +2313,13 @@ export class AuditRunner {
     // Evidence verification (issue #3): reject hallucinated paths, line
     // numbers and snippets before they reach the database. The thrown error
     // is delivered back to the agent as a tool failure so it can re-report
-    // with real evidence. Shard entries additionally pin findings to their
-    // own file list; single/aggregate runs may reference any repo file.
-    const entry = this.active.get(context.runId) ?? this.paused.get(context.runId)
-    const allowedFiles = entry?.kind === 'shard'
-      ? new Set((entry.plan?.shards?.[entry.shardIndex]?.files ?? [])
-        .map(file => String(file).replaceAll('\\', '/')))
-      : undefined
+    // with real evidence.
     const verification = verifyFindingEvidence({
       repoPath: task.repo_path,
       filePath,
       lineStart,
       lineEnd,
       snippet: input.code_snippet,
-      allowedFiles,
     })
     if (!verification.ok) throw new Error(formatEvidenceProblems(verification.problems))
     if (verification.corrected) {
@@ -2718,7 +2362,7 @@ export class AuditRunner {
       .slice(0, 24)
     const result = this.store.addFinding(context.taskId, {
       run_id: context.runId,
-      shard_id: context.shardId ?? '',
+      shard_id: '',
       prompt_id: promptId,
       skill_id: skillId,
       title,
@@ -2824,9 +2468,9 @@ export class AuditRunner {
     const entry = this.active.get(context.runId) ?? this.paused.get(context.runId)
     if (entry) {
       // A subagent (non-root session) must not hijack the run's canonical
-      // summary or push progress to the finish gate; only the audit root /
-      // shard / aggregate / review session may. Subagents still get their text
-      // recorded on the run when it has no summary yet, but never overwrite it.
+      // summary or push progress to the finish gate; only the audit root or the
+      // review session may. Subagents still get their text recorded on the run
+      // when it has no summary yet, but never overwrite it.
       const isRoot = !context.agentSessionId || context.agentSessionId === entry.sessionId
       if (isRoot) {
         entry.summary = String(summary ?? '')
@@ -2852,7 +2496,8 @@ export class AuditRunner {
       throw new Error('只有复核会话可以提交复核结论')
     }
     const verdicts = Array.isArray(input?.verdicts) ? input.verdicts : []
-    if (verdicts.length === 0) throw new Error('复核结论不能为空')
+    const chainVerdicts = Array.isArray(input?.chains) ? input.chains : []
+    if (verdicts.length === 0 && chainVerdicts.length === 0) throw new Error('复核结论不能为空')
     const allowed = ['confirmed', 'needs-review', 'rejected']
     const problems = []
     const rows = []
@@ -2874,6 +2519,21 @@ export class AuditRunner {
         note: clip(String(item?.note ?? ''), 1000),
       })
     }
+    const chainRows = []
+    for (const item of chainVerdicts) {
+      const chainId = String(item?.chain_id ?? '').trim()
+      const status = String(item?.status ?? '').trim()
+      if (!allowed.includes(status)) {
+        problems.push(`未知的组合链结论 ${status || '（空）'}（可选：${allowed.join(', ')}）`)
+        continue
+      }
+      const chain = chainId ? this.store.getChain(chainId) : null
+      if (!chain || chain.task_id !== entry.taskId) {
+        problems.push(`组合链 ${chainId || '（空）'} 不存在或不属于本次审计`)
+        continue
+      }
+      chainRows.push({ chainId, status, note: clip(String(item?.note ?? ''), 1000) })
+    }
     if (problems.length) throw new Error(problems.join('；'))
     for (const row of rows) {
       this.store.updateFinding(row.findingId, {
@@ -2883,12 +2543,21 @@ export class AuditRunner {
         review_run_id: context.runId,
       })
     }
+    for (const row of chainRows) {
+      this.store.updateChain(row.chainId, {
+        status: row.status,
+        note: row.note,
+        reviewed_at: nowIso(),
+      })
+    }
     const done = rows.length
     entry.progress.done = (entry.progress.done ?? 0) + done
     entry.progress.percent = Math.min(99, 90 + (entry.progress.done / Math.max(1, entry.progress.total)) * 9)
-    entry.progress.note = `已复核 ${entry.progress.done}/${entry.progress.total} 条`
+    entry.progress.note = chainRows.length > 0
+      ? `已复核 ${entry.progress.done}/${entry.progress.total} 条，组合链结论 ${this.store.countChains({ runId: context.runId, status: 'confirmed' })} 条确认`
+      : `已复核 ${entry.progress.done}/${entry.progress.total} 条`
     this.persistProgress(context.runId)
-    return { ok: true, reviewed: done, total: entry.progress.total }
+    return { ok: true, reviewed: done, total: entry.progress.total, chains: chainRows.length }
   }
 
   finish(runId, { error, cancelled = false, paused = false, note } = {}) {
@@ -2906,11 +2575,16 @@ export class AuditRunner {
     if (!run) return
     const findingsCount = this.store.countFindingsForRun(runId)
     const failure = error ?? entry.error
-    // Read coverage is reported, never enforced: the agent decides how deep to
-    // go. It is recorded on the run and folded into the completion line so a
-    // run that opened a fraction of its scope cannot pass for a clean sweep.
+    // Read coverage is measured from what the agent actually opened, never from
+    // its own claim. It is recorded on the run and folded into the completion
+    // line so a run that opened a fraction of its scope cannot pass for a clean
+    // sweep.
     const coverage = coverageSummary(entry)
-    const status = paused
+    const task = this.store.getTask(run.task_id)
+    const coverageGate = this.shouldGateCoverage(entry, coverage, { paused, cancelled, failure })
+    if (coverageGate) entry.coverageGateApplied = true
+    const pausing = paused || coverageGate
+    const status = pausing
       ? 'paused'
       : cancelled || entry.cancelRequested
         ? 'cancelled'
@@ -2919,17 +2593,17 @@ export class AuditRunner {
           : 'completed'
     const progress = {
       ...entry.progress,
-      // A sharded run counts finished slices, a review run counts reviewed
-      // findings; otherwise finished vulnerability types. Fall back to the
-      // persisted count when donePrompts is empty after an orphan resume (the
-      // pre-pause names are no longer in memory), so completion never regresses.
-      done: entry.kind === 'shard' || entry.kind === 'aggregate' || entry.kind === 'review'
+      // A review run counts reviewed findings; otherwise finished vulnerability
+      // types. Fall back to the persisted count when donePrompts is empty after
+      // an orphan resume (the pre-pause names are no longer in memory), so
+      // completion never regresses.
+      done: entry.kind === 'review'
         ? entry.progress.done ?? 0
         : Math.max(entry.donePrompts.length, entry.progress.done ?? 0),
       findings: findingsCount,
       percent: status === 'completed' ? 100 : entry.progress.percent ?? 0,
       stage: status === 'paused'
-        ? '已暂停'
+        ? (coverageGate ? '覆盖不足' : '已暂停')
         : status === 'failed'
           ? '失败'
           : status === 'cancelled'
@@ -2937,26 +2611,35 @@ export class AuditRunner {
             : '完成',
       note: clip(
         note
-          ?? (status === 'paused'
-            ? '已暂停，点击「继续」可从中断点继续审计'
-            : failure || (status === 'cancelled' ? '运行已取消' : `审计完成${coverageNote(coverage)}`)),
+          ?? (coverageGate
+            ? coverageGateNote(coverage)
+            : status === 'paused'
+              ? '已暂停，点击「继续」可从中断点继续审计'
+              : failure || (status === 'cancelled' ? '运行已取消' : `审计完成${coverageNote(coverage)}`)),
         600,
       ),
-      // Issue #10: the durable coverage number comes from the inferred ledger
-      // (single) or the reconciled slice ledgers (shard), never from notes.
+      // The durable coverage number comes from the inferred read ledger, never
+      // from notes.
       readFiles: entry.readFiles instanceof Set ? entry.readFiles.size : entry.progress.readFiles ?? 0,
       // Read coverage of the audit scope. Structured (not only prose) so the
       // report and the UI can show "read 12/40" instead of a vague "完成".
-      coveragePct: coverage?.pct ?? null,
-      coverageRead: coverage?.read ?? null,
-      coverageTotal: coverage?.total ?? null,
-      coverageLow: coverage ? coverage.low : null,
-      unreadFiles: coverage?.unreadSample ?? [],
+      // A review session carries no audited list of its own, so its finish()
+      // would otherwise blank the numbers the audit phase recorded — keep the
+      // persisted values when this phase has nothing to measure.
+      coveragePct: coverage?.pct ?? entry.progress.coveragePct ?? null,
+      coverageRead: coverage?.read ?? entry.progress.coverageRead ?? null,
+      coverageTotal: coverage?.total ?? entry.progress.coverageTotal ?? null,
+      coverageLow: coverage ? coverage.low : entry.progress.coverageLow ?? null,
+      unreadFiles: coverage?.unreadSample ?? entry.progress.unreadFiles ?? [],
+      // Persist the gate marker: a run resumed after a restart must not be
+      // paused a second time for the same shortfall.
+      ...(coverageGate ? { coverageGateApplied: true } : {}),
       updatedAt: nowIso(),
     }
 
-    // A slice run that ends without finishing must not leave slices pending.
-    if (!paused && (entry.kind === 'shard' || entry.kind === 'aggregate')) {
+    // A legacy sharded run that ends without finishing must not leave its slice
+    // rows pending; current runs have no slice rows, so this is a no-op for them.
+    if (!paused) {
       if (status === 'cancelled') {
         this.closeShardRecords(runId, {
           runningStatus: 'cancelled',
@@ -2972,7 +2655,7 @@ export class AuditRunner {
       }
     }
 
-    if (paused) {
+    if (pausing) {
       entry.pauseRequested = false
       entry.error = null
       this.paused.set(runId, entry)
@@ -2982,19 +2665,22 @@ export class AuditRunner {
 
     this.store.updateRun(runId, {
       status,
-      finished_at: paused ? null : nowIso(),
+      finished_at: pausing ? null : nowIso(),
       findings_count: findingsCount,
       // The coverage caveat rides along with the summary as well as the note:
       // the report renders the summary, and a "全部完成" summary with no
-      // caveat is exactly the reading this is meant to prevent.
-      summary: clip(`${entry.summary || entry.assistantText || ''}${status === 'completed' ? coverageNote(coverage) : ''}`, 4000),
+      // caveat is exactly the reading this is meant to prevent. A run held by
+      // the coverage gate keeps the caveat too — it is paused *because* of it.
+      summary: clip(
+        `${entry.summary || entry.assistantText || ''}${status === 'completed' || coverageGate ? coverageNote(coverage) : ''}`,
+        4000,
+      ),
       error: failure ? clip(failure, 1000) : null,
       progress,
     })
 
-    const task = this.store.getTask(run.task_id)
     if (task) {
-      if (paused) {
+      if (pausing) {
         this.store.updateTask(task.id, { status: 'paused' })
       } else if (task.schedule_type !== 'manual' && task.enabled) {
         const next = rescheduleAfterRun(task)
@@ -3007,7 +2693,7 @@ export class AuditRunner {
       // moving the baseline past unaudited changes would hide them from the next
       // incremental run — re-auditing a diff is cheap, silently skipping it is not.
       const baseline = String(run.base_commit ?? '').trim()
-      if (baseline && !paused && status === 'completed') {
+      if (baseline && !pausing && status === 'completed') {
         this.store.updateTask(task.id, { base_commit: baseline })
       }
     }
@@ -3026,14 +2712,14 @@ export class AuditRunner {
     }
 
     // Keep the conversation in the sidebar instead of disposing the session.
-    if (!paused) this.retainSession(entry, task, run)
+    if (!pausing) this.retainSession(entry, task, run)
 
     // A stop (budget/timeout/cancel) leaves the host turn alive unless the
     // agent is told to cancel: it goes on reading files and calling tools with
     // no run behind them. A run that completed naturally already ended its
     // turn, so cancelling it would only mark a finished conversation as
     // interrupted. Paused runs keep their session on purpose.
-    if (!paused) {
+    if (!pausing) {
       entry.stopReason = failure || (status === 'cancelled' ? '运行已取消' : '审计已完成')
       if (status !== 'completed') this.stopAgent(runId, entry)
     }
@@ -3163,13 +2849,11 @@ export class AuditRunner {
 
   /** Close the record of a paused run that was cancelled instead of resumed. */
   finishPausedRecord(runId, entry, note) {
-    if (entry.kind === 'shard' || entry.kind === 'aggregate') {
-      this.closeShardRecords(runId, {
-        runningStatus: 'cancelled',
-        pendingStatus: 'cancelled',
-        note,
-      })
-    }
+    this.closeShardRecords(runId, {
+      runningStatus: 'cancelled',
+      pendingStatus: 'cancelled',
+      note,
+    })
     this.store.updateRun(runId, {
       status: 'cancelled',
       finished_at: nowIso(),
@@ -3643,145 +3327,6 @@ async function planShardsSafeAsync(repoPath) {
   }
 }
 
-/** Compose the audit instruction for one slice of a sharded audit. */
-export function buildShardAuditPrompt(task, shard, workspace, prompts, signals = null, scaScan = null, extras = {}) {
-  const sections = prompts.map((prompt, index) => {
-    const label = `${index + 1}. ${prompt.name}（分类：${prompt.category || '未分类'}，默认级别：${prompt.default_severity}）`
-    return `### ${label}\n${prompt.content.trim()}`
-  })
-  const files = shard.files ?? []
-  const fileList = files.length
-    ? files.map(file => `- ${file}`).join('\n')
-    : '- （本切片没有可审计文件）'
-  const siblings = (workspace?.siblingShards ?? []).length
-    ? workspace.siblingShards.map(item => `- ${item}`).join('\n')
-    : '- （无其他切片）'
-  const entries = (workspace?.entryFiles ?? []).length
-    ? workspace.entryFiles.map(file => `- ${file}`).join('\n')
-    : '- （未识别到入口文件）'
-  const signalSection = signals?.length ? formatSignalsSection(signals) : ''
-  const scaSection = formatScaSection(scaScan)
-  // Same reachability map as the single-session prompt, but scoped to this
-  // slice: the agent only needs the entry points its own files sit behind.
-  const surfaceSection = formatAttackSurfaceSection(extras.attackSurface)
-
-  // 提示：为了让多个切片会话之间能命中 DSH 的 prompt 前缀缓存，把“所有切片
-  // 完全相同”的部分（角色、通用规矩、上报方式、漏洞清单）放在最前面，把
-  // “每个切片各不相同”的部分（切片信息、文件清单、兄弟切片、入口文件、
-  // 静态信号）放在最后。这样共享前缀在多个切片之间逐字节一致，可被上游缓存，
-  // 显著降低整次分片审计的 token 消耗。
-  return `你是一名资深代码安全审计工程师，正在执行一个自动化的代码审计任务。本次任务把仓库切成了多个切片，每个切片由一个独立会话审计，你负责其中的一个切片。
-
-# 任务信息
-- 任务名称：${task.name}
-- 审计目录：${task.repo_path}
-- 任务说明：${task.description || '（无）'}
-
-# 审计范围约束
-- 只审计下面列出的漏洞类型。未列出的漏洞类型一律不审计、不报告。
-- 你的审计对象是本切片文件清单中的文件（清单在最后）。为了追踪调用链，可以只读查看切片外的文件，但漏洞必须落在本切片清单内的文件上；发现的问题属于其他切片时不要上报，交给对应切片或最后的跨切片汇聚处理。
-- 必须使用只读方式查看代码：禁止修改、创建、删除仓库中的任何文件；禁止运行 npm install / pip install 等安装命令；禁止构建、测试、运行仓库代码；禁止 git commit / git checkout 等写操作；禁止执行任何会产生副作用的命令。你唯一的"写入"通道是调用 code_audit_* 工具上报结果。
-- 所有文件路径使用相对审计目录的路径，禁止使用绝对路径。
-- 只报告有明确代码证据的问题；不确定、无法定位到具体代码的猜测不要上报。
-
-# 本次启用的漏洞审计提示词
-${sections.join('\n\n')}
-
-# 已读文件清单上报（必须遵守）
-- 每读完一批文件（建议 5～15 个），调用工具 \`code_audit_report_files\` 上报这批已读文件的相对路径，参数 files 为路径数组。
-- 增量上报即可，重复上报同一个文件不会出错，插件会自动去重。
-- 这份清单是本切片的覆盖率台账：没有上报的文件会被视为未审计。审计结束时，清单里的每一个文件都应该已上报。
-- 插件同时会从你的文件读取行为自动登记覆盖率，上报清单用于对账；两者不一致时以自动登记为准。
-
-# 进度上报（必须遵守）
-- 按上面的顺序逐个类型审计，不要跳过。
-- 开始审计某个类型前，调用工具 \`code_audit_report_progress\`，参数 prompt_name 为该类型名称，status 为 started。prompt_name 必须与类型名称完全一致（插件按名称精确匹配计入完成度，模糊或简称不计）。
-- 完成该类型（无论是否发现问题）后再次调用，status 为 done，note 用一句话说明结果，例如"已检查 12 个文件，未发现符合条件的问题"。
-- 即使忘记上报进度也不会影响统计：插件会从你的文件读取行为自动统计覆盖率，但请按要求上报，让用户看到准确的阶段说明。
-- 覆盖率会被如实记录：插件统计你实际读过的文件占审计范围的比例，运行结束时会写进进度与总结。只翻了小半个仓库就收尾，报告里会点名未读文件——所以请把范围内的文件真正打开看过，而不是只按文件名猜。
-- 全部类型完成后调用 \`code_audit_submit_summary\`。
-
-# 上报方式（必须遵守）
-每确认一个漏洞，调用工具 \`code_audit_submit_finding\`，参数含义：
-- title：简短明确的漏洞标题
-- severity：critical / high / medium / low / info 之一
-- category：漏洞分类
-- cwe_id：对应的 CWE 编号（如 CWE-89 注入、CWE-79 XSS、CWE-78 命令注入、CWE-502 反序列化），不确定时留空，不要编造
-- confidence：置信度 high / medium / low 之一。high = 证据完整且触发路径可复现；medium = 触发路径明确但未实际复现；low = 疑似但存在不确定性
-- file_path：相对路径
-- line_start / line_end：证据代码所在行号（整数）
-- code_snippet：关键代码片段（不超过 20 行）
-- description：漏洞成因与影响
-- evidence：可复现的触发路径或数据流（source → sink）
-- recommendation：具体修复建议
-- poc_request：可利用漏洞必须提供 PoC 请求包示例。包含（1）原始 HTTP 请求：请求行、Host、必要的 Cookie/Token/Content-Type 等 Header、Body；（2）一条把同一请求写成可直接执行的 curl 命令。仅当漏洞无法通过 HTTP 触发（如本地条件、需依赖内部状态）时留空，并在 evidence 中说明复现步骤。
-- prompt_name：命中的审计提示词名称（例如 "${prompts[0]?.name ?? ''}"）
-${scaSection ? `\n${scaSection}\n` : ''}
-# 切片信息
-- 本切片：第 ${(shard.index ?? 0) + 1} 片 / 共 ${workspace?.shardCount ?? '?'} 片
-- 切片名称：${shard.name}
-- 切片路径：${shard.path}
-- 本切片文件数：${shard.file_count ?? files.length}
-- 全仓库可审计文件数：${workspace?.totalFiles ?? '?'}
-
-# 其他切片（不要重复审计）
-${siblings}
-
-# 本切片入口文件（建议优先从这里开始）
-${entries}
-${surfaceSection ? `\n${surfaceSection}\n` : ''}${signalSection ? `\n${signalSection}\n` : ''}
-# 本切片文件清单（必须逐个审计）
-以下是本切片需要审计的全部文件，使用相对审计目录的路径。请逐个打开阅读，不要只抽样。
-${fileList}
-
-# 结束要求
-- 确认清单中的文件都已审计并上报过已读文件清单后，调用工具 \`code_audit_submit_summary\` 输出本切片的总结：已审计文件数与覆盖比例、发现数量与概要、需要跨切片关注的问题（例如调用链延伸到其他切片但无法在本切片确认的疑点）。
-- 如果本次没有任何发现，也必须调用 \`code_audit_submit_summary\` 说明"未发现符合条件的问题"，不要直接结束。`
-}
-
-/** Compose the cross-slice reconciliation instruction for a sharded audit. */
-export function buildAggregatePrompt(task, plan, shards, findings) {
-  const shardLines = shards.map(shard => {
-    const readCount = shard.files_read?.length ?? 0
-    const summary = clip(shard.summary, 1500) || '（该切片未提交总结）'
-    return `## ${shard.name}（${shard.path}，${shard.file_count} 文件，已上报已读 ${readCount}，状态：${shard.status}）\n${summary}`
-  }).join('\n\n')
-
-  const findingLines = findings.length
-    ? clipBytes(
-      findings.map(finding => {
-        const line = finding.line_start ? `:${finding.line_start}` : ''
-        return `- [${finding.severity}] ${finding.title} — ${finding.file_path}${line}（${finding.category || '未分类'}）`
-      }).join('\n'),
-      12000,
-    )
-    : '（本次没有任何切片上报漏洞）'
-
-  return `你是一名资深代码安全审计工程师。本仓库的审计已被切成 ${shards.length} 个切片，每个切片由一个独立会话完成。你的任务是做最后的跨切片核对与全局总结。
-
-# 任务信息
-- 任务名称：${task.name}
-- 审计目录：${task.repo_path}
-- 任务说明：${task.description || '（无）'}
-- 切片策略：${plan?.strategy ?? '（未知）'}
-
-# 各切片结果
-${shardLines}
-
-# 已提交漏洞清单
-${findingLines}
-
-# 跨切片核对任务（必须遵守）
-- 使用只读方式查看代码：禁止修改、创建、删除仓库中的任何文件；禁止运行安装/构建/测试类命令；禁止 git 写操作；禁止执行任何会产生副作用的命令。所有路径使用相对审计目录的路径。
-- 重点核对被切片边界截断的污点流：controller → service → dao 这类跨目录的调用链，source 在一个切片、sink 在另一个切片时，单个切片会话最容易漏报。请挑选上面切片总结里提到的疑点以及高危入口，实际打开代码确认数据流是否贯通。
-- 重点核对切片之间的共享安全边界：统一认证/授权中间件、全局输入校验、反序列化入口、SQL 拼接工具类、模板渲染、文件上传处理、加解密工具。这类代码被多个切片调用，单切片视角无法判断是否所有调用点都做了校验。
-- 只把确认成立的问题用 \`code_audit_submit_finding\` 上报，prompt_name 填 "跨切片汇总"；不要重复上报上面清单里已有的问题。
-- 如果核对后确认没有跨切片问题，不要为了凑数上报。
-
-# 结束要求
-- 调用工具 \`code_audit_submit_summary\` 输出全局审计总结：整体风险判断、最重要的发现、切片覆盖情况（哪些切片已完成、已读文件覆盖率）、跨切片核对结论（哪些污点流已确认贯通或被排除）。`
-}
-
 /** Compose the audit instruction for a task driven by a code audit Skill. */
 export function buildSkillAuditPrompt(task, skill, mirror = null) {
   const native = Boolean(mirror?.name)
@@ -3846,7 +3391,7 @@ ${skillSection}
  * Issue #4: prompt for the independent review pass. The reviewer re-derives
  * every finding from scratch instead of trusting the audit session's claims.
  */
-function buildReviewPrompt(task, findings) {
+function buildReviewPrompt(task, findings, chains = []) {
   const findingLines = findings.length
     ? clipBytes(
       findings.map((finding) => {
@@ -3864,6 +3409,7 @@ function buildReviewPrompt(task, findings) {
       12000,
     )
     : '（本次运行没有待复核的发现）'
+  const chainSection = formatChainSection(chains)
 
   return `你是独立的安全发现复核员。下面是自动化审计会话提交的问题清单，你的职责是反向验证每一条，而不是相信原结论。
 
@@ -3881,7 +3427,7 @@ ${findingLines}
 - 检查可达性：exec/system/eval 等危险调用的入参是否其实是常量或受控拼接（不可达即否决）。
 - 核对证据：报告所指文件与行号的代码是否真实存在且与描述一致；行号漂移超过 3 行且无法重新定位时按 rejected 处理。
 - 只读约束：禁止修改任何文件、禁止安装依赖、禁止构建/测试/git 写操作；用只读方式查看代码。
-
+${chainSection ? `\n${chainSection}` : ''}
 # 上报方式
 逐条调用工具 \`code_audit_submit_review\`，参数 verdicts 为数组，每项：
 - finding_id：待复核发现的 id（必须逐条对应上面的 id）
@@ -3890,8 +3436,12 @@ ${findingLines}
   - needs-review：无法确证也无法否决，值得人工跟进
   - rejected：无触发路径、被缓解措施阻断、或原报告与代码不符
 - note：结论理由（确认时给出完整触发路径；否决时说明是哪一层防护或哪处不符）
-
+${chains.length > 0 ? `\n同一个调用还有 \`chains\` 参数（数组，每项 chain_id / status / note），用于给上面候选组合链下结论：
+- chain_id：候选链的 id
+- status：三选一，含义同 verdict（confirmed / needs-review / rejected）
+- note：成立时写清「前一条为后一条创造了什么条件」；不成立时写清是哪一环断了
+没有把握的链选 needs-review；不要因为单条发现不严重就直接否决一条链。\n` : ''}
 # 结束要求
-- 所有条目复核完毕后，调用 \`code_audit_submit_summary\` 总结：确认数 / 待人工数 / 否决数，以及一段整体结论。
+- 所有条目复核完毕后，调用 \`code_audit_submit_summary\` 总结：确认数 / 待人工数 / 否决数${chains.length > 0 ? '，以及成立的组合链数量' : ''}，以及一段整体结论。
 - 一条都不要遗漏；没有把握时选 needs-review，不要猜。`
 }

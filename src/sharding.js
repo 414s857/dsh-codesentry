@@ -183,29 +183,6 @@ function planShardsFromFiles(files, shardFileCount, maxShards) {
   }
 }
 
-/**
- * Extra context a shard prompt needs about the whole repository: the other
- * shards' names and the repo-level entry files, so the session knows where
- * its slice sits and which files belong to the aggregation pass.
- */
-export function buildShardWorkspaceInfo(plan, shard) {
-  const others = plan.shards
-    .filter(item => item.index !== shard.index)
-    .map(item => `${item.name}（${item.fileCount} 文件，路径前缀 ${item.path}）`)
-  const entryFiles = plan.shards
-    .flatMap(item => item.files)
-    .filter(isEntryFile)
-    .slice(0, 20)
-  return {
-    mode: plan.mode,
-    strategy: plan.strategy,
-    totalFiles: plan.totalFiles,
-    shardCount: plan.shards.length,
-    siblingShards: others,
-    entryFiles,
-  }
-}
-
 // ------------------------------------------------------------------ internals
 
 /**

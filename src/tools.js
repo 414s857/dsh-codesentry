@@ -268,12 +268,12 @@ export async function registerAuditTools(ctx, { store, runner, dataDir, log = ()
 
   register(defineTool({
     name: 'code_audit_submit_review',
-    description: '复核会话专用：逐条提交安全发现的复核结论（confirmed / needs-review / rejected），供二次复核阶段写回台账。',
+    description: '复核会话专用：逐条提交安全发现的复核结论（confirmed / needs-review / rejected），并可同时给候选组合利用链下结论，供二次复核阶段写回台账。',
     parameters: {
       verdicts: {
         type: 'array',
         description: '复核结论数组，每项 { finding_id, verdict, note }',
-        required: true,
+        required: false,
         items: {
           type: 'object',
           properties: {
@@ -286,6 +286,24 @@ export async function registerAuditTools(ctx, { store, runner, dataDir, log = ()
             note: { type: 'string', description: '结论理由：确认时给出完整触发路径；否决时说明是哪一层防护或哪处不符' },
           },
           required: ['finding_id', 'verdict'],
+        },
+      },
+      chains: {
+        type: 'array',
+        description: '候选组合利用链结论数组，每项 { chain_id, status, note }。verdicts 与 chains 至少要有一个非空。',
+        required: false,
+        items: {
+          type: 'object',
+          properties: {
+            chain_id: { type: 'string', description: '候选组合链的 id（来自复核提示里的 chain_id）' },
+            status: {
+              type: 'string',
+              description: `组合链结论，${REVIEW_STATUSES.filter(status => status !== 'pending').join(' / ')} 之一`,
+              enum: REVIEW_STATUSES.filter(status => status !== 'pending'),
+            },
+            note: { type: 'string', description: '成立时写清前一条为后一条创造了什么条件；不成立时写清是哪一环断了' },
+          },
+          required: ['chain_id', 'status'],
         },
       },
     },
@@ -341,27 +359,6 @@ export async function registerAuditTools(ctx, { store, runner, dataDir, log = ()
       if (!context) return noRunResult('无法上报进度')
       if (context.closed) return stoppedResult(runner, context)
       return runner.reportProgress(context, args)
-    },
-  }))
-
-  register(defineTool({
-    name: 'code_audit_report_files',
-    description: '上报已经读完的文件清单。每读完一批文件调用一次，用于记录本次审计的覆盖率台账；重复上报会自动去重。',
-    parameters: {
-      files: {
-        type: 'array',
-        items: { type: 'string' },
-        description: '已读完的文件的相对路径数组（相对审计目录）',
-        required: true,
-      },
-      note: { type: 'string', description: '可选的说明，例如本批文件审计的结论' },
-    },
-    output: { schema: { type: 'json' }, render: (_args, value) => textResult(value) },
-    async execute(args, exec) {
-      const context = runner.contextForAgent(exec.agent)
-      if (!context) return noRunResult('无法上报已读文件')
-      if (context.closed) return stoppedResult(runner, context)
-      return runner.reportFiles(context, args)
     },
   }))
 

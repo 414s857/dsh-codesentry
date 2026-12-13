@@ -147,6 +147,29 @@ export class AuditStore {
         PRIMARY KEY (run_id, fingerprint)
       );
       CREATE INDEX IF NOT EXISTS idx_run_findings_task ON run_findings(task_id, run_id);
+
+      -- Combination chains: pairs of findings that may compose into a worse
+      -- attack path. Kept in their own table so a chain can be nominated,
+      -- reviewed and reported without pretending to be a finding of its own.
+      CREATE TABLE IF NOT EXISTS chains (
+        id TEXT PRIMARY KEY,
+        task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+        run_id TEXT REFERENCES runs(id) ON DELETE SET NULL,
+        signature TEXT NOT NULL,
+        kind TEXT NOT NULL DEFAULT '',
+        title TEXT NOT NULL DEFAULT '',
+        severity TEXT NOT NULL DEFAULT 'high',
+        members_json TEXT NOT NULL DEFAULT '[]',
+        rationale TEXT NOT NULL DEFAULT '',
+        verify TEXT NOT NULL DEFAULT '',
+        status TEXT NOT NULL DEFAULT 'candidate',
+        note TEXT NOT NULL DEFAULT '',
+        reviewed_at TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_chains_signature ON chains(task_id, signature);
+      CREATE INDEX IF NOT EXISTS idx_chains_task ON chains(task_id, created_at DESC);
     `)
     this.ensureColumn('findings', 'shard_id', "TEXT NOT NULL DEFAULT ''")
     this.db.exec('CREATE INDEX IF NOT EXISTS idx_findings_shard ON findings(shard_id);')
@@ -817,6 +840,118 @@ export class AuditStore {
     return Number(row?.count ?? 0)
   }
 
+  // ---------------------------------------------------------------- chains
+
+  /**
+   * Persist a nominated chain. Re-nominating the same pair on a later run keeps
+   * one row (the signature is unique per task) and only refreshes the text, so
+   * a chain does not duplicate itself every time the task runs.
+   */
+  addChain(taskId, input) {
+    const existing = this.db
+      .prepare('SELECT * FROM chains WHERE task_id = ? AND signature = ?')
+      .get(taskId, input.signature)
+    const stamp = nowIso()
+    if (existing) {
+      this.db.prepare(
+        `UPDATE chains SET run_id = ?, kind = ?, title = ?, severity = ?, members_json = ?,
+          rationale = ?, verify = ?, updated_at = ? WHERE id = ?`,
+      ).run(
+        input.run_id ?? existing.run_id,
+        input.kind ?? existing.kind,
+        input.title ?? existing.title,
+        input.severity ?? existing.severity,
+        JSON.stringify(input.members ?? parseJson(existing.members_json, [])),
+        input.rationale ?? existing.rationale,
+        input.verify ?? existing.verify,
+        stamp,
+        existing.id,
+      )
+      return { chain: this.getChain(existing.id), created: false }
+    }
+    const id = newId('c')
+    this.db.prepare(
+      `INSERT INTO chains (id, task_id, run_id, signature, kind, title, severity, members_json,
+        rationale, verify, status, note, reviewed_at, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'candidate', '', NULL, ?, ?)`,
+    ).run(
+      id,
+      taskId,
+      input.run_id ?? null,
+      input.signature,
+      input.kind ?? '',
+      input.title ?? '',
+      input.severity ?? 'high',
+      JSON.stringify(input.members ?? []),
+      input.rationale ?? '',
+      input.verify ?? '',
+      stamp,
+      stamp,
+    )
+    return { chain: this.getChain(id), created: true }
+  }
+
+  getChain(id) {
+    const row = this.db.prepare('SELECT * FROM chains WHERE id = ?').get(id)
+    return row ? this.mapChain(row) : undefined
+  }
+
+  listChains({ taskId, runId, status } = {}) {
+    const clauses = []
+    const params = []
+    if (taskId) {
+      clauses.push('task_id = ?')
+      params.push(taskId)
+    }
+    if (runId) {
+      clauses.push('run_id = ?')
+      params.push(runId)
+    }
+    if (status) {
+      clauses.push('status = ?')
+      params.push(status)
+    }
+    const where = clauses.length ? `WHERE ${clauses.join(' AND ')}` : ''
+    return this.db
+      .prepare(`SELECT * FROM chains ${where} ORDER BY created_at DESC`)
+      .all(...params)
+      .map(row => this.mapChain(row))
+  }
+
+  updateChain(id, patch) {
+    const current = this.getChain(id)
+    if (!current) return undefined
+    const pick = (key, fallback) =>
+      Object.prototype.hasOwnProperty.call(patch, key) ? patch[key] : fallback
+    this.db.prepare(
+      `UPDATE chains SET status = ?, note = ?, reviewed_at = ?, severity = ?, updated_at = ? WHERE id = ?`,
+    ).run(
+      pick('status', current.status),
+      pick('note', current.note),
+      pick('reviewed_at', current.reviewed_at),
+      pick('severity', current.severity),
+      nowIso(),
+      id,
+    )
+    return this.getChain(id)
+  }
+
+  countChains({ runId, status } = {}) {
+    const clauses = []
+    const params = []
+    if (runId) {
+      clauses.push('run_id = ?')
+      params.push(runId)
+    }
+    if (status) {
+      clauses.push('status = ?')
+      params.push(status)
+    }
+    const where = clauses.length ? `WHERE ${clauses.join(' AND ')}` : ''
+    const row = this.db.prepare(`SELECT COUNT(*) AS count FROM chains ${where}`).get(...params)
+    return Number(row?.count ?? 0)
+  }
+
   // --------------------------------------------------------------- settings
 
   getSetting(key, fallback) {
@@ -969,6 +1104,26 @@ export class AuditStore {
       session_id: row.session_id ?? null,
       started_at: row.started_at ?? null,
       finished_at: row.finished_at ?? null,
+      created_at: row.created_at,
+      updated_at: row.updated_at,
+    }
+  }
+
+  mapChain(row) {
+    return {
+      id: row.id,
+      task_id: row.task_id,
+      run_id: row.run_id ?? null,
+      signature: row.signature,
+      kind: row.kind ?? '',
+      title: row.title ?? '',
+      severity: row.severity ?? 'high',
+      members: parseJson(row.members_json, []),
+      rationale: row.rationale ?? '',
+      verify: row.verify ?? '',
+      status: row.status ?? 'candidate',
+      note: row.note ?? '',
+      reviewed_at: row.reviewed_at ?? null,
       created_at: row.created_at,
       updated_at: row.updated_at,
     }

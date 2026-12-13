@@ -8,6 +8,7 @@ const LABELS = {
   schedule: { manual: '手动触发', once: '定时一次', cron: 'Cron 周期', interval: '固定间隔' },
   auditScope: { full: '全量审计', incremental: '增量审计（只看变更）' },
   runStatus: { running: '运行中', paused: '已暂停', completed: '已完成', failed: '失败', cancelled: '已取消' },
+  chainStatus: { candidate: '候选', confirmed: '确认成立', 'needs-review': '需人工确认', rejected: '不成立' },
 }
 
 const FINDINGS_PAGE_SIZE = 20
@@ -113,6 +114,7 @@ function progressHtml(run) {
     parts.push(`已读 ${progress.readFiles} 文件`)
   }
   if (progress.findings) parts.push(`${progress.findings} 个漏洞`)
+  if (progress.chains) parts.push(`${progress.chains} 条组合链`)
   if (running) {
     const elapsed = runElapsed(run)
     if (elapsed) parts.push(`已运行 ${elapsed}`)
@@ -952,6 +954,7 @@ function renderSettings() {
           <div class="field"><label>默认模型（可选）</label><input name="defaultModel" placeholder="例如 deepseek-chat" value="${esc(settings.defaultModel ?? '')}"></div>
           <div class="field full"><label class="checkbox-line" style="font-weight:normal"><input type="checkbox" name="findingReviewEnabled" ${settings.findingReviewEnabled === false ? '' : 'checked'}> 审计完成后自动进行独立二次复核（确认的问题才进主报告）</label><div class="hint">关闭后审计结果直接出报告，不做二次复核；默认开启。</div></div>
           <div class="field full"><label class="checkbox-line" style="font-weight:normal"><input type="checkbox" name="scaOnlineLookup" ${settings.scaOnlineLookup === false ? '' : 'checked'}> 依赖漏洞联网查询（OSV 在线漏洞库）</label><div class="hint">开启后每次审计会用依赖清单查询 OSV（GHSA / PyPA / Go / OSS-Fuzz 汇总），覆盖内置库之外的绝大部分已知漏洞；结果缓存 24 小时，网络不可用时自动退回内置库，不影响审计。内网/离线环境可关闭。</div></div>
+          <div class="field full"><label class="checkbox-line" style="font-weight:normal"><input type="checkbox" name="coverageGateEnabled" ${settings.coverageGateEnabled === false ? '' : 'checked'}> 覆盖率不足时暂停运行并要求补读（覆盖率闸门）</label><div class="hint">开启后，手动触发的运行如果在结束时有超过 40% 的审计范围内文件从未被读过，会以「暂停」状态收尾并保留进度，点「继续」可让 Agent 接着读这些文件；每轮最多触发一次，定时任务不受影响。关闭后只在报告里提示覆盖率，不暂停。</div></div>
           <div class="field full"><label class="checkbox-line" style="font-weight:normal"><input type="checkbox" name="enforceReadOnlyTools" ${settings.enforceReadOnlyTools === false ? '' : 'checked'}> 在工具层强制只读（禁用写入 / 命令执行类工具）</label><div class="hint">开启后审计会话在工具注册层屏蔽 write/edit/bash/pwsh 等会修改仓库或执行代码的工具，而不只是靠提示词约束；默认开启。</div></div>
           <div class="full"><button class="btn primary" type="submit">保存设置</button></div>
         </form>
@@ -1032,6 +1035,7 @@ function bindPanelExtras() {
             findingReviewEnabled: data.get('findingReviewEnabled') === 'on',
             enforceReadOnlyTools: data.get('enforceReadOnlyTools') === 'on',
             scaOnlineLookup: data.get('scaOnlineLookup') === 'on',
+            coverageGateEnabled: data.get('coverageGateEnabled') === 'on',
           },
         })
         toast('设置已保存')
@@ -1375,10 +1379,12 @@ function renderCodeContext(ctx, finding) {
 async function openFindingModal(finding) {
   // The state list only carries a trimmed finding; fetch the full body (code
   // snippet, evidence, PoC, recommendation) on demand when the detail opens.
+  let chains = []
   if (finding && !finding._full) {
     try {
       const payload = await api(`/findings/${finding.id}`)
       if (payload?.finding) finding = { ...payload.finding, _full: true }
+      chains = Array.isArray(payload?.chains) ? payload.chains : []
     } catch (error) {
       toast(error.message, true)
       return
@@ -1395,6 +1401,21 @@ async function openFindingModal(finding) {
       contextHtml = `<div class="section-title">代码上下文</div><div class="context-error">无法读取源码：${esc(error.message)}</div>`
     }
   }
+  const chainHtml = chains.length > 0
+    ? `<div class="section-title">组合利用链</div>
+      <div class="chain-list">${chains.map(chain => {
+        const others = (chain.members ?? []).filter(member => !member.self)
+        const otherText = others.length > 0
+          ? others.map(member => `${esc(member.title)}<small class="mono">（${esc(member.file_path || '—')}${member.line_start ? `:${member.line_start}` : ''}）</small>`).join('、')
+          : '—'
+        return `<div class="chain-item">
+          <div><strong>${esc(chain.title)}</strong> <span class="badge">${esc(LABELS.chainStatus[chain.status] ?? chain.status)}</span></div>
+          <div class="hint">与 ${otherText} 组合</div>
+          ${chain.rationale ? `<div class="prose">${esc(chain.rationale)}</div>` : ''}
+          ${chain.note ? `<div class="hint">复核意见：${esc(chain.note)}</div>` : ''}
+        </div>`
+      }).join('')}</div>`
+    : ''
   const body = `
     <div class="detail-grid">
       <dt>严重级别</dt><dd>${badge(finding.severity, LABELS.severity[finding.severity] ?? finding.severity)}</dd>
@@ -1406,6 +1427,7 @@ async function openFindingModal(finding) {
       <dt>更新时间</dt><dd>${esc(fmtDate(finding.updated_at))}</dd>
     </div>
     ${contextHtml}
+    ${chainHtml}
     ${finding.description ? `<div class="section-title">漏洞描述</div><div class="prose">${esc(finding.description)}</div>` : ''}
     ${finding.evidence ? `<div class="section-title">触发路径 / 数据流</div><div class="prose">${esc(finding.evidence)}</div>` : ''}
     ${finding.code_snippet ? `<div class="section-title">证据代码</div><div class="snippet">${esc(finding.code_snippet)}</div>` : ''}

@@ -4,7 +4,7 @@ import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
-import { planShards, planShardsAsync, buildShardWorkspaceInfo, SHARD_STATUS_LABELS } from '../src/sharding.js'
+import { planShards, planShardsAsync, SHARD_STATUS_LABELS } from '../src/sharding.js'
 
 /** Build a throwaway repo tree from a { relativePath: contents } map. */
 function makeRepo(files) {
@@ -128,24 +128,6 @@ test('async walker yields the same plan as the sync walker', async () => {
   } finally {
     rmSync(root, { recursive: true, force: true })
   }
-})
-
-test('buildShardWorkspaceInfo lists siblings and entry files', () => {
-  const plan = {
-    mode: 'sharded',
-    strategy: 's',
-    totalFiles: 4,
-    shards: [
-      { index: 0, name: 'a', path: 'a', fileCount: 2, files: ['a/index.js', 'a/util.js'] },
-      { index: 1, name: 'b', path: 'b', fileCount: 2, files: ['b/server.py', 'b/x.py'] },
-    ],
-  }
-  const info = buildShardWorkspaceInfo(plan, plan.shards[0])
-  assert.equal(info.shardCount, 2)
-  assert.equal(info.siblingShards.length, 1)
-  assert.match(info.siblingShards[0], /^b/)
-  assert.ok(info.entryFiles.includes('a/index.js'))
-  assert.ok(info.entryFiles.includes('b/server.py'))
 })
 
 test('SHARD_STATUS_LABELS covers every stored status', () => {
