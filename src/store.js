@@ -167,6 +167,12 @@ export class AuditStore {
     this.ensureColumn('findings', 'review_run_id', "TEXT NOT NULL DEFAULT ''")
     this.ensureColumn('tasks', 'audit_mode', "TEXT NOT NULL DEFAULT 'prompts'")
     this.ensureColumn('tasks', 'skill_id', "TEXT NOT NULL DEFAULT ''")
+    // Incremental audit: `audit_scope` is 'full' or 'incremental'; `base_commit`
+    // remembers the HEAD the previous incremental run audited, so the next run can
+    // diff against it instead of re-reading the whole repository.
+    this.ensureColumn('tasks', 'audit_scope', "TEXT NOT NULL DEFAULT 'full'")
+    this.ensureColumn('tasks', 'base_commit', "TEXT NOT NULL DEFAULT ''")
+    this.ensureColumn('runs', 'base_commit', "TEXT NOT NULL DEFAULT ''")
     this.ensureColumn('skills', 'skill_md', "TEXT NOT NULL DEFAULT ''")
     this.ensureColumn('skills', 'references_json', "TEXT NOT NULL DEFAULT '[]'")
     this.ensureColumn('skills', 'manifest_json', "TEXT NOT NULL DEFAULT '{}'")
@@ -405,9 +411,10 @@ export class AuditStore {
     const stamp = nowIso()
     const id = newId('t')
     this.db.prepare(
-      `INSERT INTO tasks (id, name, repo_path, description, prompt_ids, audit_mode, skill_id, status, schedule_type,
-        schedule_at, schedule_cron, interval_minutes, next_run_at, enabled, provider, model, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      `INSERT INTO tasks (id, name, repo_path, description, prompt_ids, audit_mode, skill_id, audit_scope, base_commit,
+        status, schedule_type, schedule_at, schedule_cron, interval_minutes, next_run_at, enabled, provider, model,
+        created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     ).run(
       id,
       input.name,
@@ -416,6 +423,8 @@ export class AuditStore {
       JSON.stringify(input.prompt_ids ?? []),
       input.audit_mode === 'skill' ? 'skill' : 'prompts',
       input.skill_id ?? '',
+      input.audit_scope === 'incremental' ? 'incremental' : 'full',
+      input.base_commit ?? '',
       input.status ?? 'draft',
       input.schedule_type ?? 'manual',
       input.schedule_at ?? null,
@@ -437,6 +446,7 @@ export class AuditStore {
     const next = { ...current, ...patch }
     this.db.prepare(
       `UPDATE tasks SET name = ?, repo_path = ?, description = ?, prompt_ids = ?, audit_mode = ?, skill_id = ?,
+        audit_scope = ?, base_commit = ?,
         status = ?, schedule_type = ?, schedule_at = ?, schedule_cron = ?, interval_minutes = ?, next_run_at = ?,
         enabled = ?, provider = ?, model = ?, updated_at = ?, last_run_at = ?
        WHERE id = ?`,
@@ -447,6 +457,8 @@ export class AuditStore {
       JSON.stringify(next.prompt_ids ?? []),
       next.audit_mode === 'skill' ? 'skill' : 'prompts',
       next.skill_id ?? '',
+      next.audit_scope === 'incremental' ? 'incremental' : 'full',
+      next.base_commit ?? '',
       next.status ?? 'draft',
       next.schedule_type ?? 'manual',
       next.schedule_at ?? null,
@@ -535,7 +547,8 @@ export class AuditStore {
     const next = { ...current, ...patch }
     this.db.prepare(
       `UPDATE runs SET status = ?, finished_at = ?, session_id = ?, trajectory_path = ?, summary = ?,
-        error = ?, findings_count = ?, progress_json = ?, skill_report = ?, files_json = ?, files_read_json = ?
+        error = ?, findings_count = ?, progress_json = ?, skill_report = ?, base_commit = ?,
+        files_json = ?, files_read_json = ?
        WHERE id = ?`,
     ).run(
       next.status,
@@ -547,6 +560,7 @@ export class AuditStore {
       next.findings_count ?? 0,
       JSON.stringify(next.progress ?? {}),
       next.skill_report ?? '',
+      next.base_commit ?? '',
       JSON.stringify(Array.isArray(next.files) ? next.files : []),
       JSON.stringify(Array.isArray(next.files_read) ? next.files_read : []),
       id,
@@ -867,6 +881,8 @@ export class AuditStore {
       prompt_ids: parseJson(row.prompt_ids, []),
       audit_mode: row.audit_mode === 'skill' ? 'skill' : 'prompts',
       skill_id: row.skill_id ?? '',
+      audit_scope: row.audit_scope === 'incremental' ? 'incremental' : 'full',
+      base_commit: row.base_commit ?? '',
       status: row.status,
       schedule_type: row.schedule_type,
       schedule_at: row.schedule_at,
@@ -897,6 +913,7 @@ export class AuditStore {
       findings_count: Number(row.findings_count ?? 0),
       progress: parseJson(row.progress_json, {}),
       skill_report: row.skill_report ?? '',
+      base_commit: row.base_commit ?? '',
       files: parseJson(row.files_json, []),
       files_read: parseJson(row.files_read_json, []),
     }

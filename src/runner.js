@@ -7,6 +7,8 @@ import { skillPromptContent } from './skillpack.js'
 import { buildShardWorkspaceInfo, isEntryFile, planShards, planShardsAsync } from './sharding.js'
 import { formatSignalsSection, scanRepositorySignals, scanRepositorySignalsAsync } from './scan.js'
 import { formatScaSection, scanDependencies, scanDependenciesAsync } from './sca.js'
+import { collectHistory, formatHistorySection, formatScopeSection } from './history.js'
+import { listChangedByMtime, listChangedFiles, readHeadCommit, restrictPlanToFiles } from './gitdiff.js'
 import { formatEvidenceProblems, normaliseRelativePath, verifyFindingEvidence } from './verify.js'
 import { REVIEW_STATUSES, clip, nowIso } from './util.js'
 
@@ -905,6 +907,78 @@ export class AuditRunner {
     return { provider, model, reasoningEffort: preset.reasoningEffort }
   }
 
+  /**
+   * Work out the file scope for an incremental run.
+   *
+   * Returns `{ mode: 'incremental', files, sourceLabel, baseCommit, headCommit }`
+   * when the repository is a git work tree and at least one file changed, and
+   * `null` for a full audit. The baseline is the commit recorded by the previous
+   * incremental run; on the first incremental run there is none, so only
+   * uncommitted work counts (and the task keeps a full-audit baseline).
+   */
+  async resolveAuditScope(task, plan) {
+    try {
+      // Baseline: the task's recorded commit, else the newest run that recorded
+      // one. The run fallback matters for a task switched to incremental after
+      // having only ever run full audits — its first incremental run then diffs
+      // against the commit that full audit actually covered, instead of
+      // re-auditing nothing but uncommitted work.
+      let base = String(task.base_commit ?? '').trim()
+      if (!base) {
+        for (const run of this.store.listRuns(task.id, 20)) {
+          const candidate = String(run.base_commit ?? '').trim()
+          if (candidate) {
+            base = candidate
+            break
+          }
+        }
+      }
+      // Intersect with the auditable file list so images, lockfiles and other
+      // non-code changes cannot inflate the scope. When the plan is unavailable
+      // (unreadable tree) keep git's own list — auditing a few extra files is
+      // better than auditing nothing.
+      const auditable = plan
+        ? new Set((plan.shards ?? []).flatMap(shard => shard.files ?? []))
+        : null
+      const narrow = list => (auditable ? list.filter(file => auditable.has(file)) : list)
+
+      const changed = await listChangedFiles(task.repo_path, base)
+      let files = narrow(changed.files)
+      let sourceLabel = {
+        'working-tree': '未提交改动',
+        commits: '上次审计后的提交',
+        'working-tree+commits': '未提交改动 + 上次审计后的提交',
+      }[changed.source] ?? ''
+      let headCommit = changed.headCommit
+
+      // Not a git work tree (or git is unusable here): fall back to modification
+      // time against the previous run, so incremental mode still narrows the
+      // scope in a plain folder instead of silently auditing everything again.
+      if (files.length === 0 && !headCommit) {
+        const previous = this.store.listRuns(task.id, 5).find(entry => entry.started_at)
+        const since = previous ? Date.parse(previous.started_at) : 0
+        const candidates = auditable ? [...auditable] : []
+        const byMtime = listChangedByMtime(task.repo_path, candidates, since)
+        if (byMtime.length > 0) {
+          files = byMtime
+          sourceLabel = '上次审计后被修改的文件'
+          headCommit = ''
+        }
+      }
+
+      if (files.length === 0) return null
+      return {
+        mode: 'incremental',
+        files,
+        sourceLabel,
+        baseCommit: changed.baseCommit,
+        headCommit,
+      }
+    } catch {
+      return null
+    }
+  }
+
   /** Start a run for a task. Returns the run record. */
   async start(taskId, trigger = 'manual') {
     const task = this.store.getTask(taskId)
@@ -941,6 +1015,29 @@ export class AuditRunner {
     const auditUnits = auditMode === 'skill' ? 1 : selectedPrompts.length
     const unitNames = auditMode === 'skill' ? [skill.name] : selectedPrompts.map(prompt => prompt.name)
 
+    // Incremental scope: narrow the audited file list to what changed since the
+    // last incremental run, so a 300k-token budget goes into the diff instead of
+    // a full re-read. Any failure (no git, unreachable base) falls back to full.
+    const scope = auditMode === 'prompts' && task.audit_scope === 'incremental'
+      ? await this.resolveAuditScope(task, plan)
+      : null
+    // A null plan (unreadable tree) would otherwise lose the narrowing entirely:
+    // restrictPlanToFiles returns null, the caller re-plans the whole repository
+    // and the run silently audits everything. Synthesise a single shard from the
+    // changed files so an incremental run stays incremental in that case too.
+    const scopedPlan = scope?.mode === 'incremental'
+      ? (restrictPlanToFiles(plan, scope.files)
+        ?? { strategy: 'single', shards: [{ index: 0, name: '变更文件', path: '', files: scope.files, fileCount: scope.files.length }] })
+      : plan
+    // A full audit has no scope block, but it still records the commit it looked
+    // at: that is the baseline the first incremental run will diff against.
+    const fullAuditCommit = auditMode === 'prompts' && !scope
+      ? await readHeadCommit(task.repo_path)
+      : ''
+    // Prior conclusions: keep the agent from re-reporting what a human already
+    // confirmed or dismissed. Cheap (one indexed query) and bounded by history.js.
+    const history = auditMode === 'prompts' ? collectHistory(this.store, taskId) : null
+
     const selection = this.resolveSelection(task)
     if (!selection.provider || !selection.model) {
       throw new Error('未选择模型：请在 DSH 设置中配置默认模型，或编辑任务选择模型后重试')
@@ -954,10 +1051,10 @@ export class AuditRunner {
       `${JSON.stringify({
         type: 'audit/run-start',
         time: nowIso(),
-        data: { runId: run.id, taskId, taskName: task.name, repoPath: task.repo_path, trigger, shardPlan: plan?.strategy ?? null },
+        data: { runId: run.id, taskId, taskName: task.name, repoPath: task.repo_path, trigger, shardPlan: plan?.strategy ?? null, auditScope: scope?.mode ?? 'full', scopeFiles: scope?.files?.length ?? null },
       })}\n`,
     )
-    this.store.updateRun(run.id, { session_id: sessionId, trajectory_path: trajectoryPath })
+    this.store.updateRun(run.id, { session_id: sessionId, trajectory_path: trajectoryPath, base_commit: scope?.headCommit ?? fullAuditCommit ?? '' })
     this.store.updateTask(taskId, { status: 'running', last_run_at: nowIso() })
 
     // 让本次审计产生的会话出现在侧栏对应的工作区里，而不是“未分组”。
@@ -1083,16 +1180,19 @@ export class AuditRunner {
             // Single-session audit covers the whole repository, so the static
             // signal scan must see every file. planShards may still return a
             // 'sharded' plan for large repos; flatten every shard's file list
-            // (dedup) so no module is dropped from the scan.
-            const planned = plan ?? (await planShardsSafeAsync(task.repo_path))
+            // (dedup) so no module is dropped from the scan. In incremental mode
+            // `scopedPlan` already holds only the changed files.
+            const planned = scopedPlan ?? plan ?? (await planShardsSafeAsync(task.repo_path))
             const fileList = planned
               ? [...new Set((planned.shards ?? []).flatMap(shard => shard.files ?? []))]
               : []
             repoSignals = (await scanRepositorySignalsAsync(task.repo_path, fileList)).signals
             // Structure summary (problem #A): file count, module sizes, entry
             // files, tech stack — so the agent starts with an attack-surface
-            // map instead of blind glob exploration.
-            repoSummary = buildRepoSummary(planned, task.repo_path, scaScan?.manifests ?? [])
+            // map instead of blind glob exploration. Incremental runs still get
+            // the whole-repo map for orientation; the scope section above already
+            // says which files are in play.
+            repoSummary = buildRepoSummary(plan ?? planned, task.repo_path, scaScan?.manifests ?? [])
             // Coverage台账: persist the planned file list on the run so reports
             // can compute real audit coverage, and cache it on the entry so
             // matchReadFile (sync, inside tool hooks) never re-walks the repo.
@@ -1106,7 +1206,9 @@ export class AuditRunner {
         const message = createUserMessage({
           content: [{
             type: 'text',
-            text: auditMode === 'skill' ? buildSkillAuditPrompt(task, skill, skillMirror) : buildAuditPrompt(task, selectedPrompts, repoSignals, scaScan, repoSummary),
+            text: auditMode === 'skill'
+              ? buildSkillAuditPrompt(task, skill, skillMirror)
+              : buildAuditPrompt(task, selectedPrompts, repoSignals, scaScan, repoSummary, { history, scope }),
           }],
           source: { kind: 'user' },
         })
@@ -2790,6 +2892,14 @@ export class AuditRunner {
       } else {
         this.store.updateTask(task.id, { status, next_run_at: null })
       }
+      // Advance the incremental baseline only when the run completed. A cancelled,
+      // failed or budget-stopped run may not have covered its whole scope, and
+      // moving the baseline past unaudited changes would hide them from the next
+      // incremental run — re-auditing a diff is cheap, silently skipping it is not.
+      const baseline = String(run.base_commit ?? '').trim()
+      if (baseline && !paused && status === 'completed') {
+        this.store.updateTask(task.id, { base_commit: baseline })
+      }
     }
 
     try {
@@ -3280,13 +3390,18 @@ function formatRepoStructureSection(summary) {
 }
 
 /** Compose the single audit instruction sent to the new agent session. */
-export function buildAuditPrompt(task, prompts, signals = null, scaScan = null, repoSummary = null) {  const sections = prompts.map((prompt, index) => {
+export function buildAuditPrompt(task, prompts, signals = null, scaScan = null, repoSummary = null, extras = {}) {
+  const sections = prompts.map((prompt, index) => {
     const label = `${index + 1}. ${prompt.name}（分类：${prompt.category || '未分类'}，默认级别：${prompt.default_severity}）`
     return `### ${label}\n${prompt.content.trim()}`
   })
   const repoSection = formatRepoStructureSection(repoSummary)
   const signalSection = signals?.length ? formatSignalsSection(signals) : ''
   const scaSection = formatScaSection(scaScan)
+  // Prior conclusions and incremental scope both change how much work the agent
+  // should do, so they sit right after the task facts and before the rules.
+  const historySection = formatHistorySection(extras.history)
+  const scopeSection = formatScopeSection(extras.scope)
 
   return `你是一名资深代码安全审计工程师，正在执行一个自动化的代码审计任务。
 
@@ -3294,7 +3409,7 @@ export function buildAuditPrompt(task, prompts, signals = null, scaScan = null, 
 - 任务名称：${task.name}
 - 审计目录：${task.repo_path}
 - 任务说明：${task.description || '（无）'}
-${repoSection ? `\n${repoSection}\n` : ''}${scaSection ? `\n${scaSection}\n` : ''}
+${repoSection ? `\n${repoSection}\n` : ''}${scopeSection ? `\n${scopeSection}\n` : ''}${historySection ? `\n${historySection}\n` : ''}${scaSection ? `\n${scaSection}\n` : ''}
 ${signalSection ? `\n${signalSection}\n` : ''}
 # 审计范围约束
 - 只审计下面列出的漏洞类型。未列出的漏洞类型一律不审计、不报告。

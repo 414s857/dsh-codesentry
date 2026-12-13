@@ -60,6 +60,16 @@ function validateTaskFields(store, input, current) {
   const provider = String(input.provider ?? current.provider ?? '').trim()
   const model = String(input.model ?? current.model ?? '').trim()
 
+  // Incremental scope only makes sense for prompts-mode audits (skill mode
+  // defines its own procedure), so it is silently forced back to full there.
+  const requestedScope = String(input.audit_scope ?? current.audit_scope ?? 'full').trim()
+  const auditScope = auditMode === 'prompts' && requestedScope === 'incremental' ? 'incremental' : 'full'
+  // Switching back to a full audit drops the incremental baseline: the next
+  // incremental run must diff from a commit the full audit actually covered.
+  const baseCommit = auditScope === 'incremental'
+    ? String(input.base_commit ?? current.base_commit ?? '').trim()
+    : ''
+
   return {
     name,
     repo_path: repoPath,
@@ -67,6 +77,8 @@ function validateTaskFields(store, input, current) {
     prompt_ids: promptIds,
     audit_mode: auditMode,
     skill_id: skillId,
+    audit_scope: auditScope,
+    base_commit: baseCommit,
     enabled,
     provider,
     model,

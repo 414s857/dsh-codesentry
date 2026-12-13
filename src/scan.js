@@ -14,10 +14,50 @@ import { readFile } from 'node:fs/promises'
  */
 
 /** Individual signals embedded in one prompt are capped per rule and overall. */
-const MAX_HITS_PER_RULE = 8
-const MAX_TOTAL_SIGNALS = 60
+const MAX_HITS_PER_RULE = 10
+const MAX_TOTAL_SIGNALS = 120
 /** Max characters of the matched line shown as excerpt. */
 const EXCERPT_MAX = 160
+/**
+ * How many source lines a `spanning` rule sees at once. Multi-line string
+ * concatenation (`"SELECT ..." +` on one line, the variable on the next) is the
+ * most common injection shape in Java/C# and is invisible to a line-at-a-time
+ * matcher.
+ */
+const SPAN_LINES = 3
+
+/**
+ * Shannon entropy of a literal, used by the high-entropy secret rule. A random
+ * 32-char API key sits around 4.5–5.0 bits/char; an English identifier or a
+ * repeated placeholder stays well under 3.8.
+ */
+function entropy(value) {
+  if (!value) return 0
+  const counts = new Map()
+  for (const char of value) counts.set(char, (counts.get(char) ?? 0) + 1)
+  let bits = 0
+  for (const count of counts.values()) {
+    const p = count / value.length
+    bits -= p * Math.log2(p)
+  }
+  return bits
+}
+
+/**
+ * Detect a hard-coded high-entropy literal assigned to a credential-looking
+ * name. Regex-only secret rules miss generated keys entirely; entropy catches
+ * them while the identifier requirement keeps false positives down.
+ */
+function matchHighEntropySecret(line) {
+  const assignment = /(?:api[_-]?key|secret|token|passwd|password|credential|private[_-]?key|access[_-]?key|auth[_-]?key)\w*\s*[:=]\s*['"`]([^'"`]{20,120})['"`]/i.exec(line)
+  if (!assignment) return null
+  const literal = assignment[1]
+  // Placeholders are long but low-entropy; skip them explicitly.
+  if (/(?:example|sample|placeholder|dummy|changeme|xxxx|your[_-]|<|\$\{|\{\{|%\(|\+)/i.test(literal)) return null
+  if (entropy(literal) < 4.2) return null
+  if (!/[A-Za-z]/.test(literal) || !/[0-9]/.test(literal)) return null
+  return literal
+}
 
 /**
  * Rule table. `pattern` matches one line (case-insensitive unless the rule
@@ -115,10 +155,269 @@ const RULES = [
     pattern: /(?:app\.(?:get|post|use)\s*\(\s*['"`][^'"`]*(?:debug|admin|internal|exec|eval)|DEBUG\s*=\s*true|FLASK_ENV\s*=\s*['"]development)/i,
     hint: '确认调试端点是否会在生产暴露，是否有鉴权保护',
   },
+  {
+    id: 'sql-format',
+    name: 'SQL 格式化/模板拼接',
+    severity: 'high',
+    spanning: true,
+    pattern: /(?:select|insert\s+into|update\s+\w+\s+set|delete\s+from)\b[\s\S]{0,240}?(?:\.format\s*\(|%\s*\(|f['"`]|\$\{|String\.format|\+)/i,
+    hint: '确认 SQL 是否由用户输入拼接而成；应改为参数化查询（占位符 + 绑定参数）',
+  },
+  {
+    id: 'sql-mybatis-dollar',
+    name: 'MyBatis ${} 拼接',
+    severity: 'high',
+    spanning: true,
+    // `${}` alone is far too common: it is also JS template interpolation and a
+    // hundred other DSLs. Two conditions together keep the rule on mappers:
+    //   1. an SQL statement earlier in the window (`SELECT … FROM t`);
+    //   2. the interpolation sits in a *value* position (`= ${a}`, `LIKE '%${a}%'`,
+    //      `IN (${a})`, `ORDER BY ${a}`) and is a plain path, not an expression.
+    // A JS query builder (`SELECT * FROM t ${where}`, `WHERE ${clauses.join(…)}`)
+    // fails both and is left to `sql-format`, which reports it correctly.
+    pattern: /(?:select[\s\S]{0,200}?from|insert\s+into|update\s+\w+\s+set|delete\s+from|merge\s+into)[\s\S]{0,240}?(?:=\s*['"]?%?|like\s+['"]?%?|\bin\s*\(\s*|values\s*\(\s*|\bset\s+|\border\s+by\s+|\bgroup\s+by\s+|\bhaving\s+|\blimit\s+)\$\{\s*[A-Za-z_][\w.]*\s*\}/i,
+    skip: /(?:ORDER\s+BY|order\s+by)\s*\$\{\s*(?:sort|order|column)\b/i,
+    hint: 'MyBatis 中 ${} 是字符串拼接（不是 #{} 预编译），确认该参数是否用户可控',
+  },
+  {
+    id: 'ssti-template',
+    name: '模板注入（SSTI）',
+    severity: 'high',
+    pattern: /(?:render_template_string|Template\s*\(\s*(?:request|req|params|args|input)|Handlebars\.compile|ejs\.render\s*\(\s*(?:req|user)|Velocity\.evaluate|freemarker\.process|new\s+Template\s*\(\s*(?:req|user))/i,
+    hint: '确认模板内容或模板字符串是否来自用户输入；用户可控模板等于任意代码执行',
+  },
+  {
+    id: 'spel-injection',
+    name: '表达式注入（SpEL/OGNL/EL）',
+    severity: 'high',
+    pattern: /(?:SpelExpressionParser|ExpressionParser|parseExpression\s*\(|Ognl\.getValue|MVEL\.eval|ScriptEngine\.eval|\$\{[^}]{0,80}(?:Runtime|exec|getClass))/i,
+    hint: '确认表达式字符串是否用户可控；表达式引擎可调用任意方法',
+  },
+  {
+    id: 'jndi-lookup',
+    name: 'JNDI 注入',
+    severity: 'critical',
+    pattern: /(?:InitialContext\s*\(|\.lookup\s*\(\s*(?:request|req|params|args|user|url|name))/i,
+    hint: '确认 lookup 的 name 是否用户可控；配合 LDAP/RMI 远程类加载可 RCE（Log4Shell 同型）',
+  },
+  {
+    id: 'php-unserialize',
+    name: 'PHP 反序列化入口',
+    severity: 'high',
+    pattern: /(?:unserialize\s*\(\s*(?:\$_|file_get_contents|base64_decode|urldecode)|__wakeup\s*\(|__destruct\s*\(|__toString\s*\()/i,
+    hint: '确认 unserialize 的输入是否用户可控，并检查本仓库是否存在可利用的 POP 链',
+  },
+  {
+    id: 'php-file-include',
+    name: 'PHP 文件包含/伪协议',
+    severity: 'high',
+    pattern: /(?:include|require)(?:_once)?\s*\(?\s*(?:\$_|php:\/\/|data:\/\/|expect:\/\/|\.\s*\$_)/i,
+    hint: '确认包含路径是否用户可控；注意 php://filter、data:// 与日志包含 getshell',
+  },
+  {
+    id: 'php-upload',
+    name: 'PHP 上传落盘',
+    severity: 'high',
+    pattern: /move_uploaded_file\s*\(/i,
+    hint: '确认上传文件的扩展名/类型/内容是否校验，落盘目录是否可被 Web 访问并解析',
+  },
+  {
+    id: 'java-deserialization',
+    name: 'Java 反序列化入口',
+    severity: 'critical',
+    pattern: /(?:ObjectInputStream|readObject\s*\(|XStream\.fromXML|Yaml\s*\(\s*\)\.load|JSON\.parseObject\s*\([^)]*Feature\.SupportAutoType|readUnshared)/i,
+    hint: '确认反序列化数据是否外部可控；检查是否存在 CommonsCollections 等 gadget 依赖',
+  },
+  {
+    id: 'java-xxe',
+    name: 'XML 解析未禁用外部实体',
+    severity: 'high',
+    pattern: /(?:DocumentBuilderFactory|SAXParserFactory|XMLInputFactory|SAXReader|XMLReaderFactory|new\s+SAXBuilder)\s*\.?\s*newInstance|new\s+SAXReader\s*\(/i,
+    hint: '确认是否设置 disallow-doctype-decl / 关闭外部实体；未设置的 XML 解析可读本地文件或 SSRF',
+  },
+  {
+    id: 'python-pickle',
+    name: 'Python 危险反序列化',
+    severity: 'critical',
+    pattern: /(?:pickle\.loads?|cPickle\.loads?|dill\.loads?|shelve\.open|yaml\.load\s*\((?![^)]*(?:Safe|safe)_?[Ll]oader)|joblib\.load|torch\.load\s*\((?![^)]*weights_only))/i,
+    hint: '确认反序列化数据来源是否可信；不可信数据用 pickle 等于任意代码执行',
+  },
+  {
+    id: 'python-format-sql',
+    name: 'Python SQL 字符串拼接',
+    severity: 'high',
+    spanning: true,
+    pattern: /(?:execute|executemany|raw|extra)\s*\(\s*(?:f['"`]|['"`][^'"`]*(?:%s|\{\})[^'"`]*['"`]\s*%|['"`][^'"`]*['"`]\s*\+|['"`][^'"`]*['"`]\s*\.format)/i,
+    hint: '确认 SQL 是否用 f-string/%/.format 拼接用户输入；应使用占位符 + 参数元组',
+  },
+  {
+    id: 'go-sql-sprintf',
+    name: 'Go SQL 格式化拼接',
+    severity: 'high',
+    pattern: /(?:db\.(?:Query|Exec|QueryRow)(?:Context)?\s*\(\s*(?:[^,)]*,\s*)?fmt\.Sprintf\s*\([^)]*(?:select|insert|update|delete|SELECT|INSERT|UPDATE|DELETE))/,
+    hint: '确认 Sprintf 是否拼入了用户输入；应改用 $1/? 占位符传参',
+  },
+  {
+    id: 'ssrf-no-allowlist',
+    name: '出网请求缺少目标校验',
+    severity: 'medium',
+    spanning: true,
+    pattern: /(?:fetch|axios|requests\.(?:get|post|put)|urlopen|http\.(?:Get|Post)|RestTemplate|WebClient|okhttp)\b[\s\S]{0,120}?(?:req\.|request\.|ctx\.(?:query|params)|params\[|\$_GET|\$_POST|args\[|user_?input)/i,
+    hint: '确认请求目标是否可被用户控制；需协议+域名白名单并阻断内网/元数据地址',
+  },
+  {
+    id: 'open-redirect',
+    name: '重定向目标用户可控',
+    severity: 'medium',
+    pattern: /(?:redirect\s*\(|res\.redirect|Response\.Redirect|header\s*\(\s*['"]Location|sendRedirect)\s*\(?\s*(?:\$_|request\.|req\.|params|args|next|url|target|return)/i,
+    hint: '确认跳转目标是否用户可控；需白名单校验，禁止直接跳外链',
+  },
+  {
+    id: 'idor-lookup',
+    name: '按请求 ID 直接取对象',
+    severity: 'medium',
+    pattern: /(?:findById|findOne|getById|\.get\s*\(|SELECT\s+\*\s+FROM)[^\n]{0,60}?(?:req\.(?:params|query|body)\.(?:id|userId|uid|orderId|accountId)|request\.(?:GET|POST)\[['"](?:id|user_id)|params\[:(?:id|user_id)\])/i,
+    hint: '确认是否校验了对象归属（当前用户是否有权访问该 ID），缺失即水平越权',
+  },
+  {
+    id: 'mass-assignment',
+    name: '请求体整体绑定模型',
+    severity: 'medium',
+    pattern: /(?:Object\.assign\s*\(\s*\w+\s*,\s*req\.body|\.\.\.\s*req\.body|@ModelAttribute|update\s*\(\s*req\.body|\.save\s*\(\s*req\.body|fill\s*\(\s*\$request->all|create\s*\(\s*\$request->all)/i,
+    hint: '确认是否过滤了 role/is_admin/balance 等敏感字段；应使用显式白名单 DTO',
+  },
+  {
+    id: 'jwt-none',
+    name: 'JWT 校验缺陷',
+    severity: 'high',
+    pattern: /(?:jwt\.decode\s*\([^)]*(?:verify\s*[:=]\s*(?:false|False)|algorithms\s*[:=]\s*\[?\s*['"]none)|alg\s*[:=]\s*['"]none|verify_signature['"]?\s*[:=]\s*False|JsonWebToken|jwt\.verify\s*\(\s*token\s*,\s*(?:''|""|null))/i,
+    hint: '确认签名算法是否被固定、是否允许 none、密钥是否硬编码或空',
+  },
+  {
+    id: 'insecure-tls',
+    name: 'TLS 校验被关闭',
+    severity: 'medium',
+    pattern: /(?:verify\s*=\s*False|rejectUnauthorized\s*:\s*false|InsecureSkipVerify\s*:\s*true|TrustAllCerts|trustAllCerts|CURLOPT_SSL_VERIFYPEER\s*,\s*(?:0|false)|NODE_TLS_REJECT_UNAUTHORIZED\s*=?\s*['"]?0)/i,
+    hint: '确认是否生产环境关闭了证书校验；关闭后中间人可直接读取流量',
+  },
+  {
+    id: 'cors-wildcard',
+    name: 'CORS 宽松配置',
+    severity: 'medium',
+    pattern: /(?:Access-Control-Allow-Origin['"]?\s*[,:]\s*['"]\*|cors\s*\(\s*\{[^}]*origin\s*:\s*(?:true|['"]\*['"])|AllowOrigins\s*:\s*\[\s*['"]\*)/i,
+    hint: '确认是否同时允许携带凭据；origin=* 且 credentials=true 等于任意站点可读响应',
+  },
+  {
+    id: 'nosql-injection',
+    name: 'NoSQL 查询注入',
+    severity: 'high',
+    pattern: /(?:\.find\s*\(\s*\{[^}]*\$where|\.find\s*\(\s*(?:req\.(?:body|query)|request\.(?:json|args))|\$ne\s*:\s*(?:req\.|request\.|\$_)|collection\.find\s*\(\s*req\.)/i,
+    hint: '确认查询对象是否直接来自请求体；传入 {"$ne": null} 可绕过认证',
+  },
+  {
+    id: 'ldap-injection',
+    name: 'LDAP 查询注入',
+    severity: 'high',
+    pattern: /(?:search\s*\(\s*[^,]*,\s*['"][^'"]*\(|DirContext|InitialDirContext|ldap.*\+)/i,
+    hint: '确认过滤器中的用户输入是否转义；未转义可用 *)(|( 注入绕过认证',
+  },
+  {
+    id: 'log-injection',
+    name: '日志写入未净化输入',
+    severity: 'low',
+    pattern: /(?:log(?:ger)?\.(?:info|warn|error|debug)|console\.log|print|System\.out\.println)\s*\([^)]*(?:req\.|request\.|\$_GET|\$_POST|params|args)/i,
+    hint: '确认是否过滤换行符；未净化可伪造日志行（日志注入/审计绕过）',
+  },
+  {
+    id: 'regex-dos',
+    name: '用户可控正则',
+    severity: 'medium',
+    pattern: /(?:new\s+RegExp\s*\(\s*(?:req\.|request\.|params|args|input)|re\.compile\s*\(\s*(?:request|req|args|user)|Pattern\.compile\s*\(\s*(?:request|req|args|user))/i,
+    hint: '确认正则是否用户可控；可构造灾难性回溯造成 ReDoS',
+  },
+  {
+    id: 'proto-pollution-sink',
+    name: '原型链污染汇点',
+    severity: 'high',
+    pattern: /(?:__proto__|constructor\s*\[\s*['"]prototype|Object\.assign\s*\(\s*\{\}\s*,\s*(?:req\.|request\.)|lodash\.(?:merge|set|zipObjectDeep)\s*\(\s*[^,]+,\s*(?:req\.|request\.)|deepMerge\s*\(\s*(?:target|obj|\{\})\s*,\s*(?:req\.|request\.))/i,
+    hint: '确认是否过滤 __proto__/constructor/prototype 键；污染后可影响所有对象',
+  },
+  {
+    id: 'cache-key-poison',
+    name: '缓存键含未净化请求头',
+    severity: 'medium',
+    pattern: /(?:cache(?:Key|_key)\s*[:=][^\n]{0,80}(?:headers?\[|getHeader|X-Forwarded|Host)|Vary\s*:\s*(?:none|$))/i,
+    hint: '确认缓存键是否包含未净化请求头；可投毒缓存影响其他用户',
+  },
+  {
+    id: 'grpc-reflection',
+    name: 'gRPC 反射/调试开启',
+    severity: 'low',
+    pattern: /(?:reflection\.Register|grpc_reflection|GrpcReflectionService|--debug-mode|debug_mode\s*=\s*True)/i,
+    hint: '确认反射服务是否在生产开放；开放后攻击者可枚举全部方法定义',
+  },
+  {
+    id: 'actuator-exposed',
+    name: 'Spring Actuator/管理端点暴露',
+    severity: 'medium',
+    pattern: /(?:management\.endpoints\.web\.exposure\.include\s*=\s*\*|management\.endpoint\.\w+\.enabled\s*=\s*true|actuator\/env|actuator\/heapdump)/i,
+    hint: '确认管理端点是否有鉴权；heapdump/env 可泄露凭据与环境变量',
+  },
+  {
+    id: 'secret-in-url',
+    name: '凭据出现在 URL/查询串',
+    severity: 'medium',
+    pattern: /(?:[?&](?:token|api_?key|access_?token|password|secret)=|https?:\/\/[^\s'"`]*:[^\s'"`@]+@)/i,
+    hint: '确认凭据是否出现在 URL；会被日志、代理与浏览器历史记录留存',
+  },
+  {
+    id: 'race-condition',
+    name: '并发竞态（先查后改）',
+    severity: 'medium',
+    spanning: true,
+    pattern: /(?:findOne|find|get|select|查询)[\s\S]{0,200}?(?:balance|stock|quota|credit|amount|余额|库存)[\s\S]{0,200}?(?:update|save|increment|decrement|=\s*[\w.]+\s*-\s*)/i,
+    hint: '确认扣减是否有原子操作或行锁；先读后写在并发下可重复消费',
+  },
 ]
 
 /** Test/doc file shapes whose hits are almost always noise. */
 const LOW_SIGNAL_PATH = /(?:^|\/)(?:test|tests|__tests__|spec|specs|mock|fixtures?|examples?|demos?|docs?)\/|\.test\.|\.spec\.|-test\.|_test\./i
+
+/**
+ * A line that opens like Markdown prose instead of code. Built-in prompt and
+ * Skill modules (`builtinskills*.js`, `prompts.js`) store long Chinese
+ * documentation inside template literals; every dangerous-API keyword in that
+ * prose (`Runtime.getRuntime().exec`, `pickle.loads`, `ObjectInputStream`) is a
+ * mention, not a call site, and used to flood the lead list with critical hits.
+ */
+const MARKDOWN_LINE = /^\s*(?:#{1,6}\s|[-*+]\s|\d+\.\s|\|\s*\S|>\s|```)/
+
+/** Share of Markdown-looking lines above which a module is documentation. */
+const PROSE_HEAVY_RATIO = 0.2
+
+/** A line that opens like a comment — such a line never executes. */
+const COMMENT_LINE = /^\s*(?:\/\/|#|\*|\/\*)/
+
+/**
+ * A line that *defines* a pattern instead of calling an API: rule tables in
+ * scanners and linters (`pattern: /pickle\.loads/`), `new RegExp('…')`. The
+ * dangerous keyword there is the text of a detector, not a call site, and
+ * reporting it makes the scanner flag itself on every self-scan.
+ */
+const PATTERN_DEFINITION = /\b(?:pattern|skip|regex|regexp|source)\s*:\s*\/|new\s+RegExp\s*\(|RegExp\s*\(\s*['"`]/
+
+/**
+ * Documentation modules are still scanned, but their Markdown-shaped lines are
+ * skipped and any surviving hit is flagged low-confidence: prose describing an
+ * exploit is not an exploit. A short file is never treated as documentation —
+ * a handful of `- ` lines in real code must not silence the whole module.
+ */
+function isProseHeavy(lines) {
+  if (lines.length < 12) return false
+  let prose = 0
+  for (const line of lines) if (MARKDOWN_LINE.test(line)) prose += 1
+  return prose >= 6 && prose / lines.length >= PROSE_HEAVY_RATIO
+}
 
 /** Severity ranking used when trimming the collected signals. */
 const SEVERITY_ORDER = { critical: 0, high: 1, medium: 2, low: 3, info: 4 }
@@ -136,19 +435,38 @@ function rankSignals(signals) {
     || a.line - b.line)
 }
 
+/**
+ * Test one rule against the file. `spanning` rules see a rolling window of
+ * `SPAN_LINES` lines so a concatenation split across lines still matches; every
+ * other rule stays line-at-a-time (cheaper and precise). A hit is reported at
+ * the window's first line and the excerpt spans the whole window.
+ */
 function scanFileForSignals(filePath, content) {
   const signals = []
   const isLowSignalPath = LOW_SIGNAL_PATH.test(filePath)
   const lines = content.split(/\r?\n/)
+  const proseHeavy = isProseHeavy(lines)
+  const lowConfidence = isLowSignalPath || proseHeavy
   for (const rule of RULES) {
     let hits = 0
     for (let index = 0; index < lines.length && hits < MAX_HITS_PER_RULE; index++) {
-      const line = lines[index]
-      if (!line || line.length > 4000) continue
-      if (rule.skip && rule.skip.test(line)) continue
-      if (!rule.pattern.test(line)) continue
-      // Comment-only lines are weak evidence; keep them only outside tests.
-      if (/^\s*(?:\/\/|#|\*|\/\*)/.test(line) && isLowSignalPath) continue
+      const windowLines = rule.spanning
+        ? lines.slice(index, index + SPAN_LINES)
+        : [lines[index]]
+      // Documentation prose inside a template literal: skip its Markdown lines
+      // entirely, so a Skill that *describes* `Runtime.exec` is not reported as
+      // if the repository *called* it. For a spanning rule the whole window has
+      // to be checked — the match often starts on a blank line just above the
+      // Markdown bullet that carries the keyword.
+      if (proseHeavy && windowLines.some(line => MARKDOWN_LINE.test(line ?? ''))) continue
+      const window = rule.spanning ? windowLines.join('\n') : lines[index]
+      if (!window || window.length > 4000 * SPAN_LINES) continue
+      // A detector's own regex literal or a comment mentioning an API is not a
+      // call site; both are skipped everywhere, not just in test/doc files.
+      if (PATTERN_DEFINITION.test(window)) continue
+      if (COMMENT_LINE.test(window)) continue
+      if (rule.skip && rule.skip.test(window)) continue
+      if (!rule.pattern.test(window)) continue
       hits += 1
       signals.push({
         ruleId: rule.id,
@@ -156,11 +474,35 @@ function scanFileForSignals(filePath, content) {
         severity: rule.severity,
         filePath,
         line: index + 1,
-        excerpt: line.trim().slice(0, EXCERPT_MAX),
+        excerpt: window.replace(/\s+/g, ' ').trim().slice(0, EXCERPT_MAX),
         hint: rule.hint,
-        lowConfidence: isLowSignalPath,
+        lowConfidence,
       })
     }
+  }
+
+  // High-entropy credential literals: the regex rules above only catch secrets
+  // whose identifier is followed by a long token; generated keys are matched by
+  // entropy instead, so they are collected here rather than as a RULES entry.
+  let secretHits = 0
+  for (let index = 0; index < lines.length && secretHits < MAX_HITS_PER_RULE; index++) {
+    const line = lines[index]
+    if (!line || line.length > 4000) continue
+    if (proseHeavy && MARKDOWN_LINE.test(line)) continue
+    if (COMMENT_LINE.test(line) || PATTERN_DEFINITION.test(line)) continue
+    const literal = matchHighEntropySecret(line)
+    if (!literal) continue
+    secretHits += 1
+    signals.push({
+      ruleId: 'high-entropy-secret',
+      name: '高熵硬编码密钥',
+      severity: 'high',
+      filePath,
+      line: index + 1,
+      excerpt: line.trim().slice(0, EXCERPT_MAX),
+      hint: `字面量熵值偏高（疑似真实密钥，长度 ${literal.length}），确认是否为可用凭据；真实密钥需立即轮换`,
+      lowConfidence,
+    })
   }
   return signals
 }
@@ -253,7 +595,7 @@ export function formatSignalsSection(signals) {
   sorted.forEach((signal, index) => {
     const location = `${signal.filePath}:${signal.line}`.replaceAll('|', '\\|')
     const excerpt = signal.excerpt.replaceAll('|', '\\|')
-    const confidence = signal.lowConfidence ? '（测试/示例文件，优先怀疑误报）' : ''
+    const confidence = signal.lowConfidence ? '（文档/测试类文件，优先怀疑误报）' : ''
     lines.push(`| ${index + 1} | ${signal.severity}${confidence} | ${location} | \`${excerpt}\` | ${signal.hint} |`)
   })
   if (sorted.length >= MAX_TOTAL_SIGNALS) {

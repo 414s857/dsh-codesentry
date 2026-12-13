@@ -22,8 +22,8 @@
     "dsh": ">=0.1.1-rc.2 <0.3.0"
   },
   "scripts": {
-    "test": "node --test test/",
-    "check": "node --check src/*.js"
+    "test": "node scripts/test.mjs",
+    "check": "node --experimental-vm-modules scripts/check.mjs"
   },
   "dsh": {
     "manifestVersion": 1,

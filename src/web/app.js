@@ -6,6 +6,7 @@ const LABELS = {
   severity: { critical: '严重', high: '高危', medium: '中危', low: '低危', info: '提示' },
   trigger: { manual: '手动', schedule: '定时', tool: 'Agent 工具' },
   schedule: { manual: '手动触发', once: '定时一次', cron: 'Cron 周期', interval: '固定间隔' },
+  auditScope: { full: '全量审计', incremental: '增量审计（只看变更）' },
   runStatus: { running: '运行中', paused: '已暂停', completed: '已完成', failed: '失败', cancelled: '已取消' },
 }
 
@@ -690,7 +691,7 @@ function renderTasks() {
       ? (task.skill_name
           ? `<span class="badge skill">Skill</span> <span class="badge info">${esc(task.skill_name)}</span>`
           : '<span class="badge danger">Skill 已删除</span>')
-      : promptNames
+      : `${promptNames}${task.audit_scope === 'incremental' ? ' <span class="badge">增量</span>' : ''}`
     const schedule = task.schedule_type === 'manual'
       ? `<span class="badge manual">手动</span>`
       : `<span class="badge ${task.schedule_type}">${LABELS.schedule[task.schedule_type] ?? task.schedule_type}</span>${task.next_run_at ? `<small class="path">下次：${esc(fmtDate(task.next_run_at))}</small>` : ''}`
@@ -1104,6 +1105,10 @@ async function openTaskModal(task) {
 
   const models = await ensureModels()
   const repoPath = task?.repo_path ?? ''
+  const auditScope = task?.audit_scope === 'incremental' ? 'incremental' : 'full'
+  const scopeHint = task?.base_commit
+    ? `上次增量基线：${esc(task.base_commit.slice(0, 12))}`
+    : '尚无增量基线：首次增量运行会以「未提交改动」为范围，全量审计完成后自动记录基线。'
 
   const body = `
     <form id="task-form" class="form-grid">
@@ -1128,6 +1133,15 @@ async function openTaskModal(task) {
             <span><b>按审计 Skill</b><small>完全按照所选 Skill 的规定执行审计。</small></span>
           </label>
         </div>
+      </div>
+      <div class="field full" data-mode-panel="prompts" ${auditMode === 'skill' ? 'hidden' : ''}>
+        <label>审计范围</label>
+        <select name="audit_scope" id="task-audit-scope">
+          <option value="full" ${auditScope === 'full' ? 'selected' : ''}>全量审计（每次通读整个仓库）</option>
+          <option value="incremental" ${auditScope === 'incremental' ? 'selected' : ''}>增量审计（只审相对上次变更的文件）</option>
+        </select>
+        <div class="hint" id="task-scope-hint">${scopeHint}</div>
+        <div class="hint">git 仓库按「上次审计后的提交 + 未提交改动」取范围；非 git 目录按文件修改时间兜底；都没有变更时自动退回全量审计，不会失败。</div>
       </div>
       <div class="field full" data-mode-panel="prompts" ${auditMode === 'skill' ? 'hidden' : ''}>
         <div class="field-head">
@@ -1177,10 +1191,13 @@ async function openTaskModal(task) {
         node.classList.toggle('active', node.dataset.mode === mode)
       })
       // Skill mode decides the whole audit scope, so vulnerability prompts are
-      // not applicable and must not be selectable.
-      const promptPanel = modal.querySelector('[data-mode-panel="prompts"]')
-      promptPanel?.querySelectorAll('input').forEach(input => {
-        input.disabled = mode === 'skill'
+      // not applicable and must not be selectable. Every prompts-only panel is
+      // visited: there are several (scope selector, prompt list), and querying
+      // just the first one silently left the prompt checkboxes enabled.
+      modal.querySelectorAll('[data-mode-panel="prompts"]').forEach(panel => {
+        panel.querySelectorAll('input, select').forEach(input => {
+          input.disabled = mode === 'skill'
+        })
       })
     }
     modeRadios.forEach(radio => radio.addEventListener('change', syncMode))
@@ -1236,6 +1253,7 @@ async function openTaskModal(task) {
         description: String(data.get('description') ?? ''),
         audit_mode: mode,
         skill_id: mode === 'skill' ? skillId : '',
+        audit_scope: mode === 'skill' ? 'full' : (String(data.get('audit_scope') ?? 'full') === 'incremental' ? 'incremental' : 'full'),
         prompt_ids: promptIds,
         schedule_type: scheduleType,
         enabled: data.get('enabled') === 'on',
