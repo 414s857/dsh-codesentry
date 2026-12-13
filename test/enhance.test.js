@@ -79,6 +79,47 @@ test('scanner catches SQL built across lines', () => {
   }
 })
 
+test('scanner does not read HTML selects or update() calls as SQL', () => {
+  // The keyword has to be followed by whitespace and not preceded by `<`, `-`
+  // or a word character. Without those guards a UI module is nothing but SQL
+  // statements: `<select data-filter=…>` and `updateFinding(` both matched, and
+  // a self-scan reported 28 SQL leads in one 1k-line frontend file.
+  const root = makeRepo({
+    'view.js': [
+      'const html = `<select data-filter="task">${options}</select>`',
+      'store.updateFinding(id, { status: "verified" })',
+      'const next = state.selected.has(id) ? "a" : "b"',
+    ].join('\n'),
+  })
+  try {
+    const { signals } = scanRepositorySignals(root, ['view.js'])
+    const sql = signals.filter(signal => signal.ruleId.startsWith('sql-'))
+    assert.deepEqual(sql.map(signal => `${signal.ruleId}:${signal.line}`), [])
+  } finally {
+    cleanup(root)
+  }
+})
+
+test('scanner still reports a real UPDATE built with concatenation', () => {
+  const root = makeRepo({
+    'dao.js': [
+      'function rename(db, name, id) {',
+      '  const sql = "UPDATE users SET name = \'" + name + "\' WHERE id = " + id',
+      '  return db.run(sql)',
+      '}',
+    ].join('\n'),
+  })
+  try {
+    const { signals } = scanRepositorySignals(root, ['dao.js'])
+    assert.ok(
+      signals.some(signal => signal.ruleId.startsWith('sql-')),
+      `expected a SQL rule to fire, got ${signals.map(signal => signal.ruleId).join(',') || '(none)'}`,
+    )
+  } finally {
+    cleanup(root)
+  }
+})
+
 test('scanner reports MyBatis ${} interpolation', () => {
   const root = makeRepo({
     'UserMapper.xml': '<select id="q">SELECT * FROM t WHERE name = \'${name}\'</select>',

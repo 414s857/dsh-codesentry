@@ -71,7 +71,11 @@ const RULES = [
     id: 'sql-concat',
     name: 'SQL 语句拼接',
     severity: 'high',
-    pattern: /(?:select|insert\s+into|update|delete\s+from)\b[^;\n]{0,200}?(?:\+\s*\w|\$\{|\+\s*['"`]|%\s*\(|format\(|f['"`]\s*\.\s*exec|\bexecute\()/i,
+    // The keyword must be followed by whitespace, not by `-` or `(`: without it
+    // every `select-cell` CSS class and every `updateFinding(` call reads as a
+    // SQL statement, which is most of what a UI module contains. The lookbehind
+    // keeps HTML out: `<select data-filter=…>` is a form control, not a query.
+    pattern: /(?<![<\w/-])(?:select|insert\s+into|update|delete\s+from)\s[^;\n]{0,200}?(?:\+\s*\w|\$\{|\+\s*['"`]|%\s*\(|format\(|f['"`]\s*\.\s*exec|\bexecute\()/i,
     hint: '确认 SQL 语句是否拼接了用户可控输入，是否存在参数化查询可用',
   },
   {
@@ -165,7 +169,10 @@ const RULES = [
     name: 'SQL 格式化/模板拼接',
     severity: 'high',
     spanning: true,
-    pattern: /(?:select|insert\s+into|update\s+\w+\s+set|delete\s+from)\b[\s\S]{0,240}?(?:\.format\s*\(|%\s*\(|f['"`]|\$\{|String\.format|\+)/i,
+    // Same guard as sql-concat: `update` must be followed by whitespace, or
+    // `updateFinding(` / `updateTask(` read as a SQL UPDATE, and the lookbehind
+    // keeps `<select …>` markup out.
+    pattern: /(?<![<\w/-])(?:select|insert\s+into|update\s+\w+\s+set|delete\s+from)\s[\s\S]{0,240}?(?:\.format\s*\(|%\s*\(|f['"`]|\$\{|String\.format|\+)/i,
     hint: '确认 SQL 是否由用户输入拼接而成；应改为参数化查询（占位符 + 绑定参数）',
   },
   {
