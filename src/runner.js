@@ -41,6 +41,37 @@ const MAX_TOKENS_CEILING = 1_000_000_000
 const DEFAULT_MAX_TOKENS_PER_RUN = 3_000_000
 
 /**
+ * `finish()` only closes the run record; the DSH session behind it keeps its
+ * turn alive and goes on reading files and calling tools with no run to report
+ * into (and no usage being recorded, because the session→run mapping is gone).
+ * A stop path therefore cancels the agent itself: re-cancel once if the host
+ * ignores the first request, then drop the handle outright.
+ */
+const AGENT_STOP_RETRY_MS = 10_000
+const AGENT_STOP_FORCE_MS = 30_000
+/**
+ * Events that arrive within this long after a cancel are the tail of the turn
+ * being cancelled (the final `turn/end`, a tool result already in flight), not
+ * proof that the host ignored it. Only activity past this settle window means
+ * the session is still working and must be disposed.
+ */
+const AGENT_STOP_SETTLE_MS = 5_000
+/**
+ * How long a budget/timeout stop lets the agent wrap up (submit what it has
+ * already confirmed, then summarise) before the run is closed for good.
+ */
+const STOP_GRACE_MS = 60_000
+
+/** Human labels for the statuses a finished run can carry. */
+const RUN_STATUS_TEXT = {
+  completed: '已完成',
+  failed: '失败',
+  cancelled: '已取消',
+  paused: '已暂停',
+  running: '运行中',
+}
+
+/**
  * Tool names that can mutate the audited repository or run arbitrary code.
  * The audit is strictly read-only: these are denied at the tool layer (not just
  * in the system prompt) via `tools.restrict` / `tools.guard` on the agent's
@@ -259,6 +290,15 @@ export class AuditRunner {
     this.paused = new Map()
     /** Runs whose async resume is in flight (guards against a double-click). */
     this.resuming = new Set()
+    /**
+     * runId -> entry of a run that has already been closed but whose DSH
+     * session is still winding down. Kept so a late session event can be
+     * attributed (and so a stop notice can be queued to the model) without
+     * resurrecting the run.
+     */
+    this.stopping = new Map()
+    /** sessionId -> entry of a run whose session is still winding down. */
+    this.stoppingBySession = new Map()
     /** Finished sessions kept alive so their conversation remains in the client sidebar. */
     this.retained = []
     this.maxRetained = Number(config.maxRetainedSessions) || 50
@@ -473,10 +513,19 @@ export class AuditRunner {
    * The latest paused run of a task recorded in the store that no longer has a
    * live in-memory entry (e.g. after a DSH/plugin restart). It can still be
    * continued by re-attaching to its durable session — see {@link resumeOrphan}.
+   *
+   * Runs that ended as `failed` *before* interruptions became recoverable still
+   * carry a durable session and their progress, so they are offered as well: the
+   * alternative is 「运行」, which starts over and throws that work away.
    */
   pausedRunRecord(taskId) {
     const candidates = this.store.pausedRuns().filter(run => run.task_id === taskId)
-    if (candidates.length === 0) return null
+    if (candidates.length === 0) {
+      const failed = this.store.listRuns(taskId, 5)
+        .filter(run => run.status === 'failed' && run.session_id)
+      if (failed.length === 0) return null
+      return failed[0]
+    }
     candidates.sort((a, b) => String(b.started_at ?? '').localeCompare(String(a.started_at ?? '')))
     return candidates[0]
   }
@@ -528,6 +577,20 @@ export class AuditRunner {
     const entry = this.active.get(runId)
     if (!entry) return
     if (epoch !== undefined && entry.epoch !== epoch) return
+    // A budget/timeout stop is already under way: the agent was told to wrap up
+    // and just finished doing so, so close the run instead of starting a review
+    // or another slice.
+    if (entry.stopRequested) {
+      if (entry.kind === 'shard') {
+        void this.onShardIdle(runId)
+        return
+      }
+      this.pauseForRecovery(runId, {
+        error: entry.stopRequested.error,
+        note: `${entry.stopRequested.error ?? '已达运行上限'}；进度与发现已保留，可点击「继续」接着跑`,
+      })
+      return
+    }
     if (entry.pauseRequested) {
       this.finish(runId, { paused: true })
       return
@@ -552,7 +615,10 @@ export class AuditRunner {
         timer.unref?.()
         return
       }
-      this.finish(runId, { error: 'Agent 没有响应指令，审计会话可能已失效，请重新运行任务' })
+      this.pauseForRecovery(runId, {
+        error: 'Agent 没有响应指令',
+        note: 'Agent 长时间没有响应（会话可能已失效或网络中断），进度与发现已保留，可点击「继续」重试',
+      })
       return
     }
     // Sharded audits fan out into worker sessions (one per slice) plus a final
@@ -578,6 +644,9 @@ export class AuditRunner {
   startHeartbeat(runId) {
     const entry = this.active.get(runId)
     if (!entry || entry.heartbeatTimer) return
+    // The duration budget starts when the run does and survives automatic
+    // retries; only an explicit 「继续」 re-arms it (see continueRun).
+    if (!entry.budgetStartedAt) entry.budgetStartedAt = entry.startedAt || Date.now()
     entry.heartbeatTimer = setInterval(() => this.heartbeat(runId), HEARTBEAT_MS)
     entry.heartbeatTimer.unref?.()
   }
@@ -603,16 +672,26 @@ export class AuditRunner {
     // Hard wall-clock budget: a run that exceeds its configured duration is
     // stopped even if it is still emitting events (stall detection only
     // covers the "no activity" case).
+    //
+    // Measured from `budgetStartedAt`, which only an explicit 「继续」 resets: an
+    // automatic retry re-arms `startedAt` to give the follow-up its own idle
+    // window, and using that here would silently renew the duration budget on
+    // every retry, so a run could outlive its limit forever.
+    const budgetFrom = entry.budgetStartedAt ?? entry.startedAt
     const maxDurationMs = MaxRunDurationMs(this.store.getSetting('maxRunDurationMinutes', this.config.maxRunDurationMinutes ?? 0))
-    if (maxDurationMs > 0 && entry.startedAt > 0 && Date.now() - entry.startedAt >= maxDurationMs) {
-      this.finish(runId, {
-        error: `审计超过最大允许时长 ${Math.round(maxDurationMs / 60_000)} 分钟，已按预算停止（进度与发现已保留，可从暂停记录继续或重跑）`,
+    if (maxDurationMs > 0 && budgetFrom > 0 && Date.now() - budgetFrom >= maxDurationMs) {
+      this.requestStop(runId, {
+        error: `审计超过最大允许时长 ${Math.round(maxDurationMs / 60_000)} 分钟`,
       })
       return
     }
     if (since >= STALL_FAIL_MS) {
-      this.finish(runId, {
-        error: `审计已 ${Math.round(since / 60000)} 分钟没有任何新活动，已判定为卡住并终止`,
+      // A long silence is far more often a dead network or an exhausted API key
+      // than a broken audit. Close it as continuable instead of terminal.
+      this.pauseForRecovery(runId, {
+        error: `审计已 ${Math.round(since / 60000)} 分钟没有任何新活动`,
+        note: `已 ${Math.round(since / 60000)} 分钟没有任何新活动（常见原因：网络中断或 API 额度用尽），`
+          + '进度与发现已保留，可点击「继续」恢复',
       })
       return
     }
@@ -625,10 +704,94 @@ export class AuditRunner {
     if (entry.progressTimer) clearTimeout(entry.progressTimer)
     if (entry.settleTimer) clearTimeout(entry.settleTimer)
     if (entry.heartbeatTimer) clearInterval(entry.heartbeatTimer)
+    if (Array.isArray(entry.stopTimers)) for (const timer of entry.stopTimers) clearTimeout(timer)
     entry.retryTimer = null
     entry.progressTimer = null
     entry.settleTimer = null
     entry.heartbeatTimer = null
+    entry.stopTimers = null
+  }
+
+  /** Best-effort `agent.cancel()` that never throws or leaves a floating rejection. */
+  cancelAgent(entry, kind = 'user') {
+    try {
+      const result = entry?.handle?.agent?.cancel?.({ kind })
+      if (result && typeof result.catch === 'function') result.catch(() => {})
+      return true
+    } catch {
+      return false
+    }
+  }
+
+  /**
+   * Actually stop the DSH session behind a run that just ended.
+   *
+   * `finish()` only closes our own run record; the host keeps the turn alive
+   * unless it is told to cancel. A session left running goes on reading files
+   * and calling tools with no live run behind them — which is exactly the
+   * "预算到了但 DSH 没停" symptom: the budget stop flipped the run to 失败 while
+   * the agent kept working, and every later submit_* call failed with
+   * 「当前不在代码审计运行中」.
+   *
+   * Cancellation is best-effort (the host may ignore it or the watcher may be
+   * gone), so re-cancel once and, if the session is still emitting events after
+   * that grace period, dispose the handle outright. A session that went quiet on
+   * its own is only cancelled, never disposed, so it stays in the client
+   * sidebar.
+   */
+  stopAgent(runId, entry) {
+    if (!entry?.handle) return
+    entry.stopAt = Date.now()
+    entry.afterStopAt = 0
+    if (runId) {
+      entry.runId = runId
+      this.stopping.set(runId, entry)
+    }
+    if (entry.sessionId) this.stoppingBySession.set(entry.sessionId, entry)
+    const forget = () => {
+      if (runId) this.stopping.delete(runId)
+      if (entry.sessionId) this.stoppingBySession.delete(entry.sessionId)
+    }
+    this.cancelAgent(entry, 'user')
+    if (Array.isArray(entry.stopTimers)) for (const timer of entry.stopTimers) clearTimeout(timer)
+    const timers = []
+    const retry = setTimeout(() => {
+      this.cancelAgent(entry, 'user')
+    }, AGENT_STOP_RETRY_MS)
+    retry.unref?.()
+    timers.push(retry)
+    const hardStop = setTimeout(() => {
+      // The session kept emitting events after two cancels, so the host did not
+      // honour them: dispose the handle to actually stop it. An idle session has
+      // already stopped on its own and stays in the sidebar.
+      const stillAlive = entry.afterStopAt > 0
+      if (stillAlive) {
+        this.cancelAgent(entry, 'disposed')
+        try {
+          entry.handle?.dispose?.()
+        } catch {
+          // ignore — the session is already gone
+        }
+        // A disposed handle must not stay in the retained list: it is no longer
+        // in the sidebar, and eviction would dispose it a second time.
+        this.retained = this.retained.filter(item => item.sessionId !== entry.sessionId)
+      }
+      entry.stopTimers = null
+      forget()
+    }, AGENT_STOP_FORCE_MS)
+    hardStop.unref?.()
+    timers.push(hardStop)
+    entry.stopTimers = timers
+  }
+
+  /**
+   * One-line notice for a closed run context: the agent must stop working
+   * instead of retrying tools that can no longer do anything.
+   */
+  closedNotice(context) {
+    const status = RUN_STATUS_TEXT[context?.runStatus] ?? context?.runStatus ?? '已结束'
+    const reason = clip(context?.stopReason ?? '', 200)
+    return `本次审计运行已结束（${status}${reason ? `：${reason}` : ''}）。不要再调用工具或继续读代码，立即用一段简短总结结束本轮工作。`
   }
 
   /**
@@ -639,12 +802,27 @@ export class AuditRunner {
   scheduleRetry(runId, error) {
     const entry = this.active.get(runId)
     if (!entry) return
+    // A run that is being stopped must not auto-continue: the grace window is
+    // for reporting, not for another attempt at the work.
+    if (entry.stopRequested) {
+      this.pauseForRecovery(runId, {
+        error: entry.stopRequested.error ?? error,
+        note: `${entry.stopRequested.error ?? '已达运行上限'}；进度与发现已保留，可点击「继续」接着跑`,
+      })
+      return
+    }
     // Both the idle watcher and a rejected followup can land here for the same
     // failure; a second timer would double-continue the session.
     if (entry.retryTimer) return
     const limit = RetryCount(this.store.getSetting('llmRetryCount', this.config.llmRetryCount ?? 3))
     if (entry.retries >= limit) {
-      this.finish(runId, { error })
+      // Auto-retry is exhausted, but the interruption itself (network drop,
+      // expired API key, provider outage) is not the user's fault and is usually
+      // temporary. Keep the run continuable instead of burning its progress.
+      this.pauseForRecovery(runId, {
+        error,
+        note: `自动续跑 ${limit} 次仍未成功（${clip(error, 120)}），进度与发现已保留，可点击「继续」重试`,
+      })
       return
     }
     const delay = RetryMinutes(
@@ -1179,6 +1357,10 @@ export class AuditRunner {
       return
     }
 
+    // The run is being stopped (budget/timeout): record what this slice found
+    // and close the run instead of starting the next slice or the aggregation.
+    const stoppingForBudget = Boolean(entry.stopRequested)
+
     const summary = clip(entry.summary || entry.assistantText, 4000)
     this.store.updateShard(shard.id, {
       status: 'completed',
@@ -1211,6 +1393,17 @@ export class AuditRunner {
       } catch {
         // ignore
       }
+    }
+
+    // Budget/timeout stop: this slice is recorded, but the run must end here
+    // rather than launch the next slice or the aggregation session. Finish
+    // before the entry is torn down so finish() still finds it in `active`.
+    if (stoppingForBudget) {
+      this.pauseForRecovery(runId, {
+        error: entry.stopRequested?.error,
+        note: `${entry.stopRequested?.error ?? '已达运行上限'}；已完成的切片结果已保留，可点击「继续」接着跑`,
+      })
+      return
     }
 
     this.clearRunTimers(entry)
@@ -1559,6 +1752,9 @@ export class AuditRunner {
       return this.resumeOrphan(runId)
     }
     if (this.active.size >= this.limit()) throw new Error('已达到最大并发审计数，请稍后再试')
+    // Resuming a budget-stopped run without raising the limit would stop it again
+    // on the first event; tell the user how to unblock it instead.
+    this.assertBudgetAllowsResume(entry.progress)
     this.resuming.add(runId)
     try {
       this.paused.delete(runId)
@@ -1579,11 +1775,20 @@ export class AuditRunner {
     entry.pauseRequested = false
     entry.cancelRequested = false
     entry.error = null
+    // A run paused by pauseForRecovery() may still carry the stop marker from the
+    // budget/stall path; leaving it set would make the very first idle callback
+    // close the run again instead of auditing.
+    entry.stopRequested = null
+    entry.stopReason = ''
+    entry.finishing = false
     entry.retries = 0
     entry.idleArms = 0
     entry.eventAt = 0
     entry.epoch = (entry.epoch ?? 0) + 1
     entry.startedAt = Date.now()
+    // An explicit 「继续」 is the one place the duration budget is renewed: the
+    // user chose to give the run more time.
+    entry.budgetStartedAt = Date.now()
     entry.followupAt = Date.now()
     entry.progress.stage = '继续审计'
     entry.progress.note = '已从暂停点继续，等待 Agent 恢复工作'
@@ -1597,7 +1802,7 @@ export class AuditRunner {
       const queued = entry.handle.agent.followup(entry.createUserMessage({
         content: [{
           type: 'text',
-          text: '继续。上一次审计被用户暂停，请从中断处继续完成剩余的审计工作，不要重复已经完成的部分。',
+          text: '继续。上一次审计被中断（暂停或外部故障），请从中断处继续完成剩余的审计工作，不要重复已经完成的部分。',
         }],
         source: { kind: 'user' },
       }))
@@ -1629,7 +1834,12 @@ export class AuditRunner {
     const run = this.store.getRun(runId)
     if (!run) throw new Error('运行记录不存在')
     if (this.active.has(runId) || this.paused.has(runId)) return this.resume(runId)
-    if (run.status !== 'paused' && run.status !== 'running') throw new Error('该运行已结束，无法继续')
+    // `failed` is accepted too: a run that an interruption killed before it became
+    // recoverable still has its durable session and its progress, and re-attaching
+    // to it is strictly better than starting the whole audit over.
+    if (run.status !== 'paused' && run.status !== 'running' && run.status !== 'failed') {
+      throw new Error('该运行已结束，无法继续')
+    }
     this.resuming.add(runId)
     try {
       return await this._resumeOrphanInner(runId, run)
@@ -1642,6 +1852,8 @@ export class AuditRunner {
     const task = this.store.getTask(run.task_id)
     if (!task) throw new Error('审计任务不存在')
     if (this.active.size >= this.limit()) throw new Error('已达到最大并发审计数，请稍后再试')
+    // Same guard for the orphan path: the persisted counters survive a restart.
+    this.assertBudgetAllowsResume(run.progress)
     const sessionId = run.session_id
     if (!sessionId) throw new Error('该运行缺少会话标识，无法恢复，请重新运行任务')
     // Legacy sharded runs cannot be re-attached cleanly as a single session.
@@ -1678,15 +1890,17 @@ export class AuditRunner {
         },
       })
     } catch (error) {
-      const note = `恢复历史会话失败（${String(error?.message ?? error)}），请重新运行任务`
-      this.closeShardRecords(runId, { runningStatus: 'cancelled', pendingStatus: 'cancelled', note })
+      // The agent handle is gone but the durable conversation is not: keep the
+      // run paused so 「继续」 can retry once the network / quota is back, rather
+      // than cancelling a run that still holds all of its progress.
+      const note = `暂时无法恢复会话（${String(error?.message ?? error)}），进度与发现已保留，可稍后点击「继续」重试`
       this.store.updateRun(runId, {
-        status: 'cancelled',
-        finished_at: nowIso(),
+        status: 'paused',
+        finished_at: null,
         error: note,
-        progress: { ...(run.progress ?? {}), stage: '已取消', note: clip(note, 300), updatedAt: nowIso() },
+        progress: { ...(run.progress ?? {}), stage: '已暂停', note: clip(note, 300), updatedAt: nowIso() },
       })
-      if (task.status === 'paused') this.store.updateTask(task.id, { status: 'cancelled', next_run_at: null })
+      if (task.status !== 'paused') this.store.updateTask(task.id, { status: 'paused' })
       throw new Error(note)
     }
     const auditMode = task.audit_mode === 'skill' ? 'skill' : 'prompts'
@@ -1869,8 +2083,22 @@ export class AuditRunner {
     entry.settleTimer.unref?.()
   }
 
-  /** Record one session event into the run's trajectory JSONL. */
+  /**
+   * Record one session event into the run's trajectory JSONL.
+   */
   onSessionEvent(session, event) {
+    // A session that is STILL emitting events well after its run was closed is
+    // one the host did not cancel; stopAgent watches this timestamp to decide
+    // whether a force dispose is needed. Keyed by session id because the run
+    // mapping is dropped from sessionRuns when the run finishes.
+    //
+    // Events inside the settle window are the tail of the cancelled turn (its
+    // final `turn/end`, an in-flight tool result) and must not count: treating
+    // them as liveness would dispose every session that stops cleanly.
+    const stopping = this.stoppingBySession.get(session.id)
+    if (stopping && Date.now() - (stopping.stopAt ?? 0) >= AGENT_STOP_SETTLE_MS) {
+      stopping.afterStopAt = Date.now()
+    }
     let runId = this.sessionRuns.get(session.id)
     if (!runId) {
       // Adopt a session whose run mapping was lost across a restart, so
@@ -1977,14 +2205,18 @@ export class AuditRunner {
   checkTokenBudget(runId) {
     const entry = this.active.get(runId)
     if (!entry) return
+    if (entry.stopRequested) return
     const maxTokens = MaxTokensPerRun(
       this.store.getSetting('maxTokensPerRun', this.config.maxTokensPerRun ?? DEFAULT_MAX_TOKENS_PER_RUN),
     )
     if (maxTokens <= 0) return
     const used = (entry.progress.tokensIn ?? 0) + (entry.progress.tokensOut ?? 0)
     if (used >= maxTokens) {
-      this.finish(runId, {
-        error: `达到 token 预算上限 ${maxTokens}（已用约 ${used}），运行已按预算停止（进度与发现已保留）`,
+      // Graceful stop, not an instant finish: the agent gets a short window to
+      // report what it already confirmed, then the run closes and the session
+      // is cancelled for real (see requestStop / stopAgent).
+      this.requestStop(runId, {
+        error: `达到 token 预算上限 ${maxTokens}（已用约 ${used}）`,
       })
     }
   }
@@ -2116,8 +2348,13 @@ export class AuditRunner {
   contextForAgent(agent) {
     const sessionId = agent?.session?.id
     if (!sessionId) return undefined
+    // A session that is still winding down after its run closed: answer from the
+    // stop record directly, so even a subagent of that session gets the notice
+    // instead of a bare "not in a run" error.
+    const stoppingEntry = this.stoppingBySession.get(sessionId)
+    const lookup = id => this.sessionRuns.get(id) ?? this.store.getRunBySession(id)?.id
     // Direct hit first (the audit root session / shard session).
-    let runId = this.sessionRuns.get(sessionId)
+    let runId = lookup(sessionId)
     let session = agent?.session
     // Subagents run in independent sessions: walk the durable parentSession
     // lineage to find the audit-run root so a subagent's submit_* tools land on
@@ -2131,7 +2368,7 @@ export class AuditRunner {
         parentId = undefined
       }
       if (!parentId) break
-      runId = this.sessionRuns.get(parentId)
+      runId = lookup(parentId)
       if (runId) break
       let parentSession
       try {
@@ -2145,23 +2382,46 @@ export class AuditRunner {
       depth += 1
     }
     if (!runId) {
-      // The in-memory map can be missing after a restart, while the durable
-      // run record still points at this session. Resolve it so the old
-      // conversation can keep submitting findings instead of erroring.
-      const linked = this.store.getRunBySession(sessionId)
-      if (linked) runId = linked.id
+      if (!stoppingEntry) return undefined
+      return {
+        runId: stoppingEntry.runId,
+        taskId: stoppingEntry.taskId,
+        agentSessionId: sessionId,
+        isSubagent: !this.sessionRuns.has(sessionId),
+        closed: true,
+        runStatus: this.store.getRun(stoppingEntry.runId)?.status ?? 'failed',
+        stopReason: stoppingEntry.stopReason ?? '',
+      }
     }
-    if (!runId) return undefined
     const run = this.store.getRun(runId)
+    if (!run) return undefined
     // Accept paused runs too: a paused audit conversation can still be
     // continued by hand in DSH and must be able to report findings.
-    if (!run || (run.status !== 'running' && run.status !== 'paused')) return undefined
-    const entry = this.active.get(runId)
+    const live = run.status === 'running' || run.status === 'paused'
+    if (!live) {
+      // The run is closed but the session may still be winding down. Hand back
+      // a `closed` context instead of `undefined` so the tools can answer with
+      // a stop notice — a bare error made the model retry the same call and
+      // burn the rest of the budget (see stopAgent).
+      const entry = this.stopping.get(runId)
+      return {
+        runId,
+        taskId: run.task_id,
+        agentSessionId: sessionId,
+        isSubagent: !this.sessionRuns.has(sessionId),
+        closed: true,
+        runStatus: run.status,
+        stopReason: run.error || entry?.stopReason || '',
+      }
+    }
+    const entry = this.active.get(runId) ?? this.paused.get(runId)
     return {
       runId,
       taskId: run.task_id,
       agentSessionId: sessionId,
       isSubagent: !this.sessionRuns.has(sessionId),
+      closed: false,
+      runStatus: run.status,
       shardId: entry?.kind === 'shard' ? entry.shardId : undefined,
       shardName: entry?.kind === 'shard' ? entry.progress?.prompt || '' : undefined,
     }
@@ -2433,7 +2693,7 @@ export class AuditRunner {
     return { ok: true, reviewed: done, total: entry.progress.total }
   }
 
-  finish(runId, { error, cancelled = false, paused = false } = {}) {
+  finish(runId, { error, cancelled = false, paused = false, note } = {}) {
     const entry = this.active.get(runId)
     if (!entry) return
     // Idempotency guard: a cancel and a natural completion can race across an
@@ -2474,9 +2734,10 @@ export class AuditRunner {
             ? '已取消'
             : '完成',
       note: clip(
-        status === 'paused'
-          ? '已暂停，点击「继续」可从中断点继续审计'
-          : failure || (status === 'cancelled' ? '运行已取消' : '审计完成'),
+        note
+          ?? (status === 'paused'
+            ? '已暂停，点击「继续」可从中断点继续审计'
+            : failure || (status === 'cancelled' ? '运行已取消' : '审计完成')),
         300,
       ),
       // Issue #10: the durable coverage number comes from the inferred ledger
@@ -2546,6 +2807,138 @@ export class AuditRunner {
 
     // Keep the conversation in the sidebar instead of disposing the session.
     if (!paused) this.retainSession(entry, task, run)
+
+    // A stop (budget/timeout/cancel) leaves the host turn alive unless the
+    // agent is told to cancel: it goes on reading files and calling tools with
+    // no run behind them. A run that completed naturally already ended its
+    // turn, so cancelling it would only mark a finished conversation as
+    // interrupted. Paused runs keep their session on purpose.
+    if (!paused) {
+      entry.stopReason = failure || (status === 'cancelled' ? '运行已取消' : '审计已完成')
+      if (status !== 'completed') this.stopAgent(runId, entry)
+    }
+  }
+
+  /**
+   * Ask the still-running session to wrap up before the run is closed.
+   *
+   * A hard `finish()` on the budget stop used to leave the agent working with
+   * no run behind it: every later `code_audit_submit_finding` answered
+   * 「当前不在代码审计运行中」 and the findings it had already confirmed were
+   * lost. So a budget/timeout stop first sends a stop notice — the run record
+   * stays 'running' during the grace window, which keeps the submit tools
+   * working — and only then closes and cancels the session.
+   */
+  requestStop(runId, { error, graceMs = STOP_GRACE_MS } = {}) {
+    const entry = this.active.get(runId)
+    if (!entry) return
+    if (entry.stopRequested) return
+    entry.stopRequested = { error, at: Date.now() }
+    entry.progress.stage = '正在停止'
+    entry.progress.note = clip(`预算/时长已到，正在让 Agent 收尾：${error ?? ''}`, 200)
+    entry.progress.updatedAt = nowIso()
+    this.persistProgress(runId)
+    const agent = entry.handle?.agent
+    if (graceMs > 0 && agent && typeof agent.followup === 'function' && typeof entry.createUserMessage === 'function') {
+      try {
+        const queued = agent.followup(entry.createUserMessage({
+          content: [{
+            type: 'text',
+            text: `停止：${error ?? '本次运行已达上限'}。不要再读新文件、不要再做新的分析；`
+              + '立即把已经确认但还没上报的漏洞用 code_audit_submit_finding 全部提交，然后提交总结并用一句话结束本轮。',
+          }],
+          source: { kind: 'user' },
+        }))
+        if (queued && typeof queued.catch === 'function') queued.catch(() => {})
+      } catch {
+        // The turn may already be gone; the deadline below still closes it.
+      }
+      const timer = setTimeout(() => {
+        if (!this.active.has(runId)) return
+        // The grace window is over: close the run as continuable so raising the
+        // budget (or waiting out the quota) is enough to pick it back up.
+        this.pauseForRecovery(runId, {
+          error,
+          note: `${error ?? '已达运行上限'}；进度与发现已保留，可点击「继续」在提高上限后接着跑`,
+        })
+      }, graceMs)
+      timer.unref?.()
+      entry.stopTimers = [...(entry.stopTimers ?? []), timer]
+      return
+    }
+    // No wrap-up window (no live agent, or the caller asked for an instant
+    // stop): close as continuable rather than failed, so raising the budget is
+    // enough to pick the run back up.
+    this.pauseForRecovery(runId, {
+      error,
+      note: `${error ?? '已达运行上限'}；进度与发现已保留，可点击「继续」在提高上限后接着跑`,
+    })
+  }
+
+  /**
+   * Close a run that something outside the user's control interrupted — a model
+   * or network error, exhausted auto-retries, a stalled session, the token or
+   * duration budget — as *paused* instead of *failed*.
+   *
+   * A failed run is a dead end: the UI only offers 「运行」, which starts a brand
+   * new session and throws away everything the interrupted run had already read
+   * and confirmed. A paused run keeps its progress, its findings and its durable
+   * conversation, so 「继续」 can pick it up once the network is back or the API
+   * quota has been topped up.
+   *
+   * The host turn is cancelled first. A paused run deliberately keeps its
+   * session (that is what makes 「继续」 cheap), but the agent must not keep
+   * working while no live run is driving it.
+   */
+  pauseForRecovery(runId, { error, note } = {}) {
+    const entry = this.active.get(runId)
+    if (!entry) return
+    if (entry.finishing) return
+    this.cancelAgent(entry, 'user')
+    const reason = clip(String(error ?? entry.error ?? '').trim(), 160)
+    // Recorded before finish(): the paused branch of finish() keeps the session
+    // and skips the stop bookkeeping, so the reason is attached here instead.
+    entry.stopReason = reason
+    this.finish(runId, {
+      paused: true,
+      // Keep the cause on the record: the note explains how to recover, the error
+      // field says what actually happened (network drop, quota, budget, stall).
+      error: reason || undefined,
+      note: note
+        ?? (reason
+          ? `运行被中断（${reason}），进度与发现已保留，可点击「继续」恢复`
+          : '运行被中断，进度与发现已保留，可点击「继续」恢复'),
+    })
+  }
+
+  /**
+   * Tokens already spent against the configured per-run budget.
+   *
+   * A run paused by the budget keeps its cumulative token counters, so resuming
+   * it without raising the limit would stop it again on the very next event.
+   * Callers use this to explain that instead of silently re-stopping.
+   */
+  budgetUsage(progress) {
+    const maxTokens = MaxTokensPerRun(
+      this.store.getSetting('maxTokensPerRun', this.config.maxTokensPerRun ?? DEFAULT_MAX_TOKENS_PER_RUN),
+    )
+    if (maxTokens <= 0) return null
+    const used = (progress?.tokensIn ?? 0) + (progress?.tokensOut ?? 0)
+    return used >= maxTokens ? { used, maxTokens } : null
+  }
+
+  /** Refuse a resume that would immediately re-hit the token budget. */
+  assertBudgetAllowsResume(progress) {
+    const exhausted = this.budgetUsage(progress)
+    if (!exhausted) return
+    const error = new Error(
+      `该运行已用约 ${exhausted.used} token，达到单次预算 ${exhausted.maxTokens}。`
+      + '请先在「设置」中提高「单次运行 token 预算」（或设为 0 不限），再点击「继续」；'
+      + '直接继续会在下一次事件时再次停止。',
+    )
+    // Surfaced to the UI as a 400 rather than an opaque 500.
+    error.status = 400
+    throw error
   }
 
   /** Close the record of a paused run that was cancelled instead of resumed. */
@@ -2732,6 +3125,11 @@ export class AuditRunner {
     }
     this.retained = []
     this.sessionRuns.clear()
+    // Runs that already closed but whose session was still winding down: drop
+    // their pending stop timers so nothing fires after unload.
+    for (const entry of this.stopping.values()) this.clearRunTimers(entry)
+    this.stopping.clear()
+    this.stoppingBySession.clear()
     if (this.lineAnchorCache) this.lineAnchorCache.clear()
     if (typeof this.readOnlyGuardDisposer === 'function') {
       try {

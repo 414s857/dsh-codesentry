@@ -235,10 +235,11 @@ async function handleTasks(req, res, url, segments, context) {
     if (paused) {
       run = await runner.resume(paused.runId)
     } else {
-      // No in-memory entry (plugin/DSH restarted): fall back to the durable
-      // paused record and re-attach to the persisted conversation.
+      // No in-memory entry (plugin/DSH restarted, or a run that was interrupted
+      // and closed as failed): fall back to the durable record and re-attach to
+      // the persisted conversation instead of discarding its progress.
       const record = runner.pausedRunRecord(id)
-      if (!record) throw httpError(400, '没有可继续的暂停运行，请点击「运行」重新开始')
+      if (!record) throw httpError(400, '没有可继续的运行记录，请点击「运行」重新开始')
       run = await runner.resumeOrphan(record.id)
     }
     sendJson(res, 200, { run })

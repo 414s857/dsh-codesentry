@@ -677,6 +677,12 @@ function renderTasks() {
   const rows = tasks.map(task => {
     const running = task.status === 'running'
     const paused = task.status === 'paused'
+    // A run that was interrupted (network drop, API quota, exhausted retries) is
+    // left as failed by older versions but still has a durable session; offering
+    // 「继续」 lets the user pick it back up instead of restarting from zero.
+    const recoverable = !running && !paused
+      && task.status === 'failed'
+      && Boolean(task.latest_run?.session_id)
     const promptNames = task.prompt_names.length
       ? task.prompt_names.map(name => `<span class="badge info">${esc(name)}</span>`).join(' ')
       : '<span class="path">未选择提示词</span>'
@@ -701,7 +707,9 @@ function renderTasks() {
           ? `<button class="btn small" data-action="pause-task" data-id="${task.id}">暂停</button><button class="btn small danger" data-action="cancel-task" data-id="${task.id}">取消</button>`
           : paused
             ? `<button class="btn small primary" data-action="resume-task" data-id="${task.id}">继续</button><button class="btn small" data-action="run-task" data-id="${task.id}">重新开始</button>`
-            : `<button class="btn small primary" data-action="run-task" data-id="${task.id}">运行</button>`}
+            : recoverable
+              ? `<button class="btn small primary" data-action="resume-task" data-id="${task.id}">继续</button><button class="btn small" data-action="run-task" data-id="${task.id}">重新开始</button>`
+              : `<button class="btn small primary" data-action="run-task" data-id="${task.id}">运行</button>`}
         <button class="btn small" data-action="edit-task" data-id="${task.id}">编辑</button>
         <button class="btn small" data-action="report-task" data-id="${task.id}">导出报告</button>
         ${task.schedule_type === 'manual'
@@ -902,7 +910,11 @@ function renderRuns() {
         ? `<button class="btn small" data-action="pause-run" data-id="${run.id}">暂停</button><button class="btn small danger" data-action="cancel-run" data-id="${run.id}">取消</button>`
         : run.status === 'paused'
           ? `<button class="btn small primary" data-action="resume-run" data-id="${run.id}">继续</button><button class="btn small danger" data-action="cancel-run" data-id="${run.id}">取消</button>`
-          : `<button class="btn small danger" data-action="delete-run" data-id="${run.id}">删除</button>`}
+          : run.status === 'failed' && run.session_id
+            // A failed run keeps its durable conversation and its progress, so
+            // re-attaching is possible once the cause (network, API quota) is gone.
+            ? `<button class="btn small primary" data-action="resume-run" data-id="${run.id}">继续</button><button class="btn small danger" data-action="delete-run" data-id="${run.id}">删除</button>`
+            : `<button class="btn small danger" data-action="delete-run" data-id="${run.id}">删除</button>`}
     </div></td>
   </tr>`).join('')
 
@@ -922,11 +934,11 @@ function renderSettings() {
     <div class="panel-body">
       <div class="settings-card">
         <h3>运行设置</h3>
-        <div class="hint">可为每次审计设置总时长与 token 预算上限：超限后运行按预算停止（进度与发现保留），0 表示不限。</div>
+        <div class="hint">可为每次审计设置总时长与 token 预算上限：超限后运行会停下来并把进度与发现保留为「已暂停」，调高上限后点「继续」即可接着跑；0 表示不限。网络中断、API 额度用尽等外部故障中断的运行同样会保留为「已暂停」，恢复后点「继续」继续。</div>
         <form id="settings-form" class="form-grid">
           <div class="field"><label>最大并发审计数</label><input type="number" min="1" step="1" name="maxConcurrentRuns" value="${esc(settings.maxConcurrentRuns ?? 1)}"></div>
-          <div class="field"><label>单次运行最大时长（分钟）</label><input type="number" min="0" max="10080" step="1" name="maxRunDurationMinutes" value="${esc(settings.maxRunDurationMinutes ?? 0)}"><div class="hint">超过此时长后运行按预算停止，0 表示不限，最大 10080（7 天）。</div></div>
-          <div class="field"><label>单次运行 token 预算</label><input type="number" min="0" max="1000000000" step="10000" name="maxTokensPerRun" value="${esc(settings.maxTokensPerRun ?? 3000000)}"><div class="hint">输入+输出 token 合计超过此值后运行按预算停止（进度与发现保留）。默认 3000000（约 300 万），0 表示不限——不限时长仓库可能一下花掉上千万 token，建议保留上限。</div></div>
+          <div class="field"><label>单次运行最大时长（分钟）</label><input type="number" min="0" max="10080" step="1" name="maxRunDurationMinutes" value="${esc(settings.maxRunDurationMinutes ?? 0)}"><div class="hint">超过此时长后运行会暂停（进度与发现保留），调高上限后点「继续」可接着跑；0 表示不限，最大 10080（7 天）。</div></div>
+          <div class="field"><label>单次运行 token 预算</label><input type="number" min="0" max="1000000000" step="10000" name="maxTokensPerRun" value="${esc(settings.maxTokensPerRun ?? 3000000)}"><div class="hint">输入+输出 token 合计超过此值后运行会暂停（进度与发现保留），调高上限后点「继续」可接着跑。默认 3000000（约 300 万），0 表示不限——不限时长仓库可能一下花掉上千万 token，建议保留上限。</div></div>
           <div class="field"><label>模型回复失败后自动续跑间隔（分钟）</label><input type="number" min="0" max="1440" step="1" name="llmRetryDelayMinutes" value="${esc(settings.llmRetryDelayMinutes ?? 5)}"><div class="hint">回复超时/失败后等待多久自动发送「继续」，0 表示立即，最大 1440（24 小时）。</div></div>
           <div class="field"><label>自动续跑次数上限</label><input type="number" min="0" max="100" step="1" name="llmRetryCount" value="${esc(settings.llmRetryCount ?? 3)}"><div class="hint">达到次数仍未成功才判定任务失败；0 表示不自动续跑。</div></div>
           <div class="field"><label>默认模型服务商（可选）</label><input name="defaultProvider" placeholder="例如 deepseek" value="${esc(settings.defaultProvider ?? '')}"><div class="hint">留空使用 DSH 默认模型。</div></div>

@@ -6,6 +6,27 @@ import { FINDING_STATUSES, REVIEW_STATUSES, SEVERITIES } from './util.js'
 
 const textResult = value => [{ type: 'text', text: JSON.stringify(value, null, 2) }]
 
+/**
+ * A closed run must answer instead of throwing.
+ *
+ * Throwing 「当前不在代码审计运行中」 made the model treat it as a transient
+ * error and retry the same call, spending the remaining budget on a loop that
+ * could never succeed. A structured "stopped" result tells it plainly to end
+ * the turn.
+ */
+const stoppedResult = (runner, context) => ({
+  stopped: true,
+  run_status: context?.runStatus ?? 'unknown',
+  notice: runner.closedNotice(context),
+})
+
+/** Same idea for a session that is not tied to any audit run at all. */
+const noRunResult = what => ({
+  stopped: true,
+  run_status: 'unknown',
+  notice: `当前会话不属于任何代码审计运行，${what}。不要再调用审计工具或继续读代码，立即用一段简短总结结束本轮工作。`,
+})
+
 /** Register the model-facing audit tools. */
 export async function registerAuditTools(ctx, { store, runner, dataDir, log = () => {} }) {
   let defineTool
@@ -206,7 +227,8 @@ export async function registerAuditTools(ctx, { store, runner, dataDir, log = ()
     output: { schema: { type: 'json' }, render: (_args, value) => textResult(value) },
     async execute(args, exec) {
       const context = runner.contextForAgent(exec.agent)
-      if (!context) throw new Error('当前不在代码审计运行中，无法上报漏洞')
+      if (!context) return noRunResult('无法上报漏洞')
+      if (context.closed) return stoppedResult(runner, context)
       const result = runner.submitFinding(context, args)
       return {
         finding_id: result.finding.id,
@@ -227,7 +249,8 @@ export async function registerAuditTools(ctx, { store, runner, dataDir, log = ()
     output: { schema: { type: 'json' }, render: (_args, value) => textResult(value) },
     async execute(args, exec) {
       const context = runner.contextForAgent(exec.agent)
-      if (!context) throw new Error('当前不在代码审计运行中，无法提交总结')
+      if (!context) return noRunResult('无法提交总结')
+      if (context.closed) return stoppedResult(runner, context)
       runner.submitSummary(context, args.summary)
       return { ok: true }
     },
@@ -259,7 +282,8 @@ export async function registerAuditTools(ctx, { store, runner, dataDir, log = ()
     output: { schema: { type: 'json' }, render: (_args, value) => textResult(value) },
     async execute(args, exec) {
       const context = runner.contextForAgent(exec.agent)
-      if (!context) throw new Error('当前不在代码审计复核会话中，无法提交复核结论')
+      if (!context) return noRunResult('无法提交复核结论')
+      if (context.closed) return stoppedResult(runner, context)
       return runner.submitReviewVerdict(context, args)
     },
   }))
@@ -277,7 +301,8 @@ export async function registerAuditTools(ctx, { store, runner, dataDir, log = ()
     output: { schema: { type: 'json' }, render: (_args, value) => textResult(value) },
     async execute(args, exec) {
       const context = runner.contextForAgent(exec.agent)
-      if (!context) throw new Error('当前不在代码审计运行中，无法提交 Skill 报告')
+      if (!context) return noRunResult('无法提交 Skill 报告')
+      if (context.closed) return stoppedResult(runner, context)
       runner.submitSkillReport(context, args.content)
       return { ok: true }
     },
@@ -303,7 +328,8 @@ export async function registerAuditTools(ctx, { store, runner, dataDir, log = ()
     output: { schema: { type: 'json' }, render: (_args, value) => textResult(value) },
     async execute(args, exec) {
       const context = runner.contextForAgent(exec.agent)
-      if (!context) throw new Error('当前不在代码审计运行中，无法上报进度')
+      if (!context) return noRunResult('无法上报进度')
+      if (context.closed) return stoppedResult(runner, context)
       return runner.reportProgress(context, args)
     },
   }))
@@ -323,7 +349,8 @@ export async function registerAuditTools(ctx, { store, runner, dataDir, log = ()
     output: { schema: { type: 'json' }, render: (_args, value) => textResult(value) },
     async execute(args, exec) {
       const context = runner.contextForAgent(exec.agent)
-      if (!context) throw new Error('当前不在代码审计运行中，无法上报已读文件')
+      if (!context) return noRunResult('无法上报已读文件')
+      if (context.closed) return stoppedResult(runner, context)
       return runner.reportFiles(context, args)
     },
   }))

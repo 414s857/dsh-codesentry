@@ -84,6 +84,9 @@ export class AuditStore {
         progress_json TEXT NOT NULL DEFAULT '{}'
       );
       CREATE INDEX IF NOT EXISTS idx_runs_task ON runs(task_id, started_at DESC);
+      -- getRunBySession is on the hot path of every audit tool call (it resolves
+      -- the run behind a session after a restart), so it must not table-scan.
+      CREATE INDEX IF NOT EXISTS idx_runs_session ON runs(session_id, started_at DESC);
 
       CREATE TABLE IF NOT EXISTS findings (
         id TEXT PRIMARY KEY,
