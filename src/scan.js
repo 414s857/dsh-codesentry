@@ -1,5 +1,6 @@
 import { readFileSync } from 'node:fs'
 import { readFile } from 'node:fs/promises'
+import { annotateSignals } from './reach.js'
 
 /**
  * Lightweight static-analysis pre-pass (problem #2): regex-based security
@@ -84,7 +85,11 @@ const RULES = [
     id: 'eval-use',
     name: 'eval/exec 动态执行',
     severity: 'high',
-    pattern: /\b(?:eval\s*\(|exec\s*\(|new\s+Function\s*\()/,
+    // `re.exec(str)` is a regex call, not code execution, and `.exec(` on any
+    // object is overwhelmingly a RegExp or a DB handle (`db.exec('PRAGMA …')`).
+    // The lookbehind drops property calls, while `child_process` imports keep
+    // their own alternative so a real shell call is still reported.
+    pattern: /(?<![.\w$])(?:eval|exec)\s*\(|new\s+Function\s*\(|(?:child_process|require\s*\(\s*['"]child_process['"]\s*\))[\s\S]{0,80}?\bexec\s*\(/,
     skip: /\b(?:this\.exec|\.exec\s*\(\s*(?:re|regex|pattern|match)\b)/,
     hint: '确认 eval/exec 的输入是否用户可控，能否改为白名单或直接调用',
   },
@@ -190,7 +195,10 @@ const RULES = [
     id: 'spel-injection',
     name: '表达式注入（SpEL/OGNL/EL）',
     severity: 'high',
-    pattern: /(?:SpelExpressionParser|ExpressionParser|parseExpression\s*\(|Ognl\.getValue|MVEL\.eval|ScriptEngine\.eval|\$\{[^}]{0,80}(?:Runtime|exec|getClass))/i,
+    // `exec` and `Runtime` need a word boundary: `${escapeHtml(executiveSummary(…))}`
+    // is a JS template expression, not a SpEL payload, and the unanchored form
+    // matched it on the `exec` prefix.
+    pattern: /(?:SpelExpressionParser|ExpressionParser|parseExpression\s*\(|Ognl\.getValue|MVEL\.eval|ScriptEngine\.eval|\$\{[^}]{0,80}(?:Runtime|exec|getClass)\b)/i,
     hint: '确认表达式字符串是否用户可控；表达式引擎可调用任意方法',
   },
   {
@@ -290,7 +298,11 @@ const RULES = [
     id: 'jwt-none',
     name: 'JWT 校验缺陷',
     severity: 'high',
-    pattern: /(?:jwt\.decode\s*\([^)]*(?:verify\s*[:=]\s*(?:false|False)|algorithms\s*[:=]\s*\[?\s*['"]none)|alg\s*[:=]\s*['"]none|verify_signature['"]?\s*[:=]\s*False|JsonWebToken|jwt\.verify\s*\(\s*token\s*,\s*(?:''|""|null))/i,
+    // A bare `JsonWebToken` identifier is a package/library name as often as it
+    // is a call site (dependency manifests, advisory text), so the pattern
+    // requires the actual dangerous shape: `alg: 'none'`, verification turned
+    // off, or `verify(token, '')`.
+    pattern: /(?:jwt\.decode\s*\([^)]*(?:verify\s*[:=]\s*(?:false|False)|algorithms\s*[:=]\s*\[?\s*['"]none)|alg\s*[:=]\s*['"]none|verify_signature['"]?\s*[:=]\s*False|jwt\.verify\s*\(\s*token\s*,\s*(?:''|""|null))/i,
     hint: '确认签名算法是否被固定、是否允许 none、密钥是否硬编码或空',
   },
   {
@@ -427,6 +439,14 @@ function isProseHeavy(lines) {
  */
 const INPUT_SOURCE = /(?:\breq(?:uest)?\.(?:query|body|params|cookies?|headers?|files?|url)\b|\brequest\.(?:args|form|json|values|get_json|GET|POST|COOKIES|headers|files|body)\b|\$_(?:GET|POST|REQUEST|COOKIES|FILES|SERVER)\b|\bparams\[|\bctx\.(?:query|params|request\.body)\b|\br\.URL\.Query\(\)|\bc\.(?:Query|Param|PostForm)\(|\bHttpServletRequest\b|\bgetParameter\s*\()/i
 
+/**
+ * Same pattern, exported for the reachability analyser (src/reach.js), which
+ * needs the identical definition of "this code reads request input". Sharing
+ * one regex keeps the signal table's "near-input" flag and the reach graph's
+ * taint propagation from drifting apart.
+ */
+export const REQUEST_INPUT_PATTERN = INPUT_SOURCE
+
 /** How many lines away from an input read a sink still counts as "near". */
 const NEAR_INPUT_LINES = 40
 
@@ -434,21 +454,26 @@ const NEAR_INPUT_LINES = 40
 const SEVERITY_ORDER = { critical: 0, high: 1, medium: 2, low: 3, info: 4 }
 
 /**
- * Order signals for prompt embedding: worst severity first, then sinks sitting
- * next to a request-input read, then by location. Trimming must happen AFTER
- * this sort — collecting in path order and breaking early let the first
- * alphabetical files eat the whole budget and silently dropped critical hits
- * from later files.
+ * Order signals for prompt embedding: worst severity first, then sinks on a
+ * path from an HTTP entry point that also reads request input (see
+ * src/reach.js), then sinks sitting next to a request-input read, then by
+ * location. Trimming must happen AFTER this sort — collecting in path order and
+ * breaking early let the first alphabetical files eat the whole budget and
+ * silently dropped critical hits from later files.
  *
  * A hit in a docs/test/fixture file is demoted two severity steps: those files
  * are full of dangerous-looking literals (a scanner's own rule table, a test
  * fixture that exercises SQL injection) and without the demotion a single test
  * file can fill the whole signal budget and bury every real source hit.
  */
+const REACH_ORDER = { tainted: 0, reachable: 1, unknown: 2, isolated: 3 }
+
 function rankSignals(signals) {
   const rank = signal => (SEVERITY_ORDER[signal.severity] ?? 9) + (signal.lowConfidence ? 2 : 0)
+  const reach = signal => REACH_ORDER[signal.reach] ?? REACH_ORDER.unknown
   return [...signals].sort((a, b) =>
     rank(a) - rank(b)
+    || reach(a) - reach(b)
     || (a.nearInput ? 0 : 1) - (b.nearInput ? 0 : 1)
     || a.filePath.localeCompare(b.filePath)
     || a.line - b.line)
@@ -560,8 +585,12 @@ function scanFileForSignals(filePath, content) {
  * Returns { signals, byFile } where byFile maps file path → signal count.
  * Missing/unreadable files are skipped silently; per-file and overall caps
  * bound the output size so prompts never flood.
+ *
+ * `options.analysis` is the reachability graph from src/reach.js; when given,
+ * every signal gets a `reach` bucket and the ranking puts entry-reachable
+ * tainted sinks first.
  */
-export function scanRepositorySignals(repoPath, files) {
+export function scanRepositorySignals(repoPath, files, { analysis = null } = {}) {
   const signals = []
   const byFile = new Map()
   const pathList = Array.isArray(files)
@@ -583,7 +612,8 @@ export function scanRepositorySignals(repoPath, files) {
   }
   // Cap only after collecting everything: severity-first so the trimmed set
   // keeps the worst leads regardless of which directory they sit in.
-  return { signals: rankSignals(signals).slice(0, MAX_TOTAL_SIGNALS), byFile }
+  const annotated = analysis ? annotateSignals(signals, analysis) : signals
+  return { signals: rankSignals(annotated).slice(0, MAX_TOTAL_SIGNALS), byFile }
 }
 
 /**
@@ -592,7 +622,7 @@ export function scanRepositorySignals(repoPath, files) {
  * file list does not block the DSH host while a run is starting. Same output
  * shape as the sync version.
  */
-export async function scanRepositorySignalsAsync(repoPath, files) {
+export async function scanRepositorySignalsAsync(repoPath, files, { analysis = null } = {}) {
   const signals = []
   const byFile = new Map()
   const pathList = Array.isArray(files)
@@ -619,24 +649,52 @@ export async function scanRepositorySignalsAsync(repoPath, files) {
     }
   }
   // Cap only after collecting everything (see the sync twin's note).
-  return { signals: rankSignals(signals).slice(0, MAX_TOTAL_SIGNALS), byFile }
+  const annotated = analysis ? annotateSignals(signals, analysis) : signals
+  return { signals: rankSignals(annotated).slice(0, MAX_TOTAL_SIGNALS), byFile }
 }
 
 /**
  * Render signals as a prompt section. `signalsFor` is the array relevant to
  * the current shard; the framing stresses leads-not-verdicts so the agent
  * verifies before reporting.
+ *
+ * When `reach.js` has annotated the signals, the reach bucket becomes the
+ * primary ordering and a dedicated column: "可从入口到达且路径上有取参" is a
+ * genuinely different lead from "这段代码没有任何入口能调到", and conflating
+ * the two is what made the old table read as a flat list of equally likely
+ * candidates.
  */
+const REACH_LABELS = {
+  tainted: '入口可达·路径取参',
+  reachable: '入口可达',
+  isolated: '无入口可达',
+  unknown: '未知',
+}
+
 export function formatSignalsSection(signals) {
   if (!signals?.length) return ''
   const sorted = rankSignals(signals)
   const nearCount = sorted.filter(signal => signal.nearInput).length
+  const hasReach = sorted.some(signal => signal.reach)
+  const reachCounts = { tainted: 0, reachable: 0, isolated: 0 }
+  if (hasReach) {
+    for (const signal of sorted) {
+      if (signal.reach in reachCounts) reachCounts[signal.reach] += 1
+    }
+  }
   const lines = [
     '# 静态扫描线索',
     '',
     '以下是正则静态扫描给出的可疑位置，**只是线索不是结论**——其中相当一部分可能是误报。',
     '审计时请逐条打开对应位置核实：确认为真实问题的按正常流程上报漏洞；排除的无需上报，也不要直接照抄线索措辞。',
   ]
+  if (hasReach) {
+    lines.push(
+      '',
+      `已按「攻击面地图」推导的可达性排序：**入口可达·路径取参 ${reachCounts.tainted} 条**（有 HTTP 入口能走到这段代码，且路径上出现过读取请求参数——优先核这些）、入口可达 ${reachCounts.reachable} 条、无入口可达 ${reachCounts.isolated} 条（没找到任何入口能调到，多半是死代码或工具函数，优先级最低）。`,
+      '可达性同样是静态推导（按同名函数连边），不是数据流证明：标「无入口可达」不代表一定安全，可能只是入口没被识别出来；标「入口可达·路径取参」也不代表变量真的流到了 sink，仍须自己顺变量确认。',
+    )
+  }
   if (nearCount > 0) {
     lines.push(
       '',
@@ -645,8 +703,12 @@ export function formatSignalsSection(signals) {
   }
   lines.push(
     '',
-    '| # | 严重度 | 位置 | 代码行 | 检查要点 |',
-    '| --- | --- | --- | --- | --- |',
+    hasReach
+      ? '| # | 严重度 | 可达性 | 位置 | 代码行 | 检查要点 |'
+      : '| # | 严重度 | 位置 | 代码行 | 检查要点 |',
+    hasReach
+      ? '| --- | --- | --- | --- | --- | --- |'
+      : '| --- | --- | --- | --- | --- |',
   )
   sorted.forEach((signal, index) => {
     const location = `${signal.filePath}:${signal.line}`.replaceAll('|', '\\|')
@@ -659,7 +721,8 @@ export function formatSignalsSection(signals) {
     // A hint containing a pipe would split the table cell and garble every row
     // after it, so escape it like the excerpt.
     const hint = String(signal.hint ?? '').replaceAll('|', '\\|')
-    lines.push(`| ${index + 1} | ${signal.severity}${confidence} | ${location} | \`${excerpt}\` | ${hint} |`)
+    const reachCell = hasReach ? ` ${REACH_LABELS[signal.reach] ?? REACH_LABELS.unknown} |` : ''
+    lines.push(`| ${index + 1} | ${signal.severity}${confidence} |${reachCell} ${location} | \`${excerpt}\` | ${hint} |`)
   })
   if (sorted.length >= MAX_TOTAL_SIGNALS) {
     lines.push('', `（线索过多，仅显示前 ${MAX_TOTAL_SIGNALS} 条；完整审计仍以文件清单为准，不要只盯线索）`)

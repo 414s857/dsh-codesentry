@@ -163,6 +163,9 @@ async function handleApi(req, res, url, route, context) {
       if (body.findingReviewEnabled !== undefined) {
         store.setSetting('findingReviewEnabled', body.findingReviewEnabled === true || body.findingReviewEnabled === 'true')
       }
+      if (body.scaOnlineLookup !== undefined) {
+        store.setSetting('scaOnlineLookup', body.scaOnlineLookup === true || body.scaOnlineLookup === 'true')
+      }
       if (body.enforceReadOnlyTools !== undefined) {
         store.setSetting('enforceReadOnlyTools', body.enforceReadOnlyTools === true || body.enforceReadOnlyTools === 'true')
       }

@@ -7,14 +7,15 @@ import { join } from 'node:path'
  * scan.js only looks at first-party source. Third-party components with known
  * CVEs are invisible to it, yet real projects carry a large share of their risk
  * there. This module parses the common manifest files, resolves the declared
- * versions and matches them against a small built-in advisory database.
+ * versions and matches them against advisories.
  *
- * Scope of the built-in DB: a curated set of widely known, high-impact
- * advisories across npm / PyPI / Maven / Go. It is intentionally small and
- * offline (no network, no lockfile-of-the-internet). When a project's manifest
- * is present but a component is not in the DB, it is simply not flagged — the
- * DB is a *floor*, not a ceiling. Extend VULN_DB over time; the matching and
- * reporting machinery does not need to change.
+ * Two sources, in order:
+ * 1. The built-in VULN_DB below — a curated set of widely known, high-impact
+ *    advisories across npm / PyPI / Maven / Go. Offline, ~20 entries, always
+ *    available. It is a *floor*, not a ceiling.
+ * 2. OSV (src/osv.js) — queried by `scanDependenciesAsync` unless disabled.
+ *    It aggregates GHSA / PyPA / Go / OSS-Fuzz and covers essentially every
+ *    published advisory, which is what makes the SCA result trustworthy.
  *
  * Matching is version-range based (a mini semver comparator), not exact-version
  * equality, so an advisory that covers "all < 4.17.21" catches older pins too.
@@ -284,7 +285,7 @@ function parsePackageLock(repoPath, readOverride) {
       if (info.link) continue
       const name = info.name || key.replace(/^.*node_modules\//, '')
       if (!name || !info.version) continue
-      deps.push({ package: name, version: String(info.version), dev: Boolean(info.dev) })
+      deps.push({ package: name, version: String(info.version), dev: Boolean(info.dev), ecosystem: 'npm' })
     }
   }
   // lockfileVersion 1: nested "dependencies".
@@ -292,7 +293,7 @@ function parsePackageLock(repoPath, readOverride) {
     const walk = map => {
       for (const [name, info] of Object.entries(map)) {
         if (!info || typeof info !== 'object') continue
-        if (info.version) deps.push({ package: name, version: String(info.version), dev: Boolean(info.dev) })
+        if (info.version) deps.push({ package: name, version: String(info.version), dev: Boolean(info.dev), ecosystem: 'npm' })
         if (info.dependencies) walk(info.dependencies)
       }
     }
@@ -317,7 +318,7 @@ function parsePackageJson(repoPath, readOverride) {
     if (!map || typeof map !== 'object') continue
     for (const [name, raw] of Object.entries(map)) {
       const version = normalizeManifestVersion(raw)
-      if (version) deps.push({ package: name, version, dev: field === 'devDependencies' })
+      if (version) deps.push({ package: name, version, dev: field === 'devDependencies', ecosystem: 'npm' })
     }
   }
   return dedupeDeps(deps)
@@ -336,7 +337,7 @@ function parseRequirements(repoPath, readOverride) {
     if (!m) continue
     const name = m[1]
     const version = m[3] ? normalizeManifestVersion(m[3]) : null
-    if (version) deps.push({ package: name, version, dev: false })
+    if (version) deps.push({ package: name, version, dev: false, ecosystem: 'PyPI' })
   }
   return dedupeDeps(deps)
 }
@@ -361,7 +362,7 @@ function parsePnpmLock(repoPath, readOverride) {
     if (m[1] && name.startsWith('@')) name = name // already scoped like @scope/name
     const version = m[3]
     if (!name || !version) continue
-    deps.push({ package: name.replace(/^\//, ''), version: normalizeManifestVersion(version) || version, dev: false })
+    deps.push({ package: name.replace(/^\//, ''), version: normalizeManifestVersion(version) || version, dev: false, ecosystem: 'npm' })
   }
   return dedupeDeps(deps)
 }
@@ -375,13 +376,24 @@ function parsePom(repoPath, readOverride) {
   let m
   while ((m = blockRe.exec(text)) !== null) {
     const block = m[1]
+    const group = (block.match(/<groupId>\s*([^<]+?)\s*<\/groupId>/i) || [])[1]
     const artifact = (block.match(/<artifactId>\s*([^<]+?)\s*<\/artifactId>/i) || [])[1]
     const version = (block.match(/<version>\s*([^<]+?)\s*<\/version>/i) || [])[1]
     if (!artifact || !version) continue
     // Skip property placeholders like ${spring.version} — we cannot resolve them offline.
     if (/\$\{/.test(version)) continue
     const v = normalizeManifestVersion(version)
-    if (v) deps.push({ package: artifact.trim(), version: v, dev: false })
+    if (!v) continue
+    // OSV keys Maven packages as "groupId:artifactId"; keep the bare artifactId
+    // too so the built-in DB (artifactId only) still matches.
+    const coords = group ? `${group.trim()}:${artifact.trim()}` : artifact.trim()
+    deps.push({
+      package: coords,
+      artifactId: artifact.trim(),
+      version: v,
+      dev: false,
+      ecosystem: 'Maven',
+    })
   }
   return dedupeDeps(deps)
 }
@@ -405,7 +417,7 @@ function parseGoMod(repoPath, readOverride) {
     const m = body.match(/^(\S+)\s+v?([0-9][^\s]*)/)
     if (!m) continue
     const v = normalizeManifestVersion(m[2])
-    if (v) deps.push({ package: m[1], version: v, dev: false })
+    if (v) deps.push({ package: m[1], version: v, dev: false, ecosystem: 'Go' })
   }
   return dedupeDeps(deps)
 }
@@ -414,7 +426,9 @@ function parseGoMod(repoPath, readOverride) {
 function dedupeDeps(deps) {
   const seen = new Map()
   for (const dep of deps) {
-    const key = `${dep.package}@${dep.version}`
+    // Key on the ecosystem too: "requests" exists on both npm and PyPI, and
+    // collapsing them would silently drop one of the two real dependencies.
+    const key = `${String(dep.ecosystem ?? '').toLowerCase()}|${dep.package}@${dep.version}`
     const prev = seen.get(key)
     if (!prev || (prev.dev && !dep.dev)) seen.set(key, dep)
   }
@@ -457,10 +471,15 @@ export function matchVulnerabilities(deps) {
   for (const dep of deps ?? []) {
     const pkg = String(dep.package ?? '').toLowerCase()
     if (!pkg) continue
+    // Maven coordinates are "groupId:artifactId" while the built-in DB is keyed
+    // by bare artifactId, so accept either form for the same dependency.
+    const aliases = new Set([pkg])
+    if (dep.artifactId) aliases.add(String(dep.artifactId).toLowerCase())
     for (const adv of VULN_DB) {
-      if (adv.package.toLowerCase() !== pkg) continue
+      if (!aliases.has(adv.package.toLowerCase())) continue
       // Only compare within the same ecosystem family when both are known.
-      if (dep.ecosystem && adv.ecosystem && dep.ecosystem !== adv.ecosystem) continue
+      // Ecosystem names are compared case-insensitively ("Maven" vs "maven").
+      if (dep.ecosystem && adv.ecosystem && dep.ecosystem.toLowerCase() !== adv.ecosystem.toLowerCase()) continue
       if (!satisfiesRange(dep.version, adv.range)) continue
       out.push({
         ecosystem: adv.ecosystem,
@@ -522,15 +541,56 @@ export async function parseManifestsAsync(repoPath) {
 /**
  * Async mirror of `scanDependencies`. Reads manifests with `fs.promises` and
  * yields so a run start does not block the DSH host while manifests load.
- * Same result shape; never throws.
+ *
+ * With `online: true` (the default) the parsed dependency list is additionally
+ * looked up in the OSV database, which covers every ecosystem GHSA/PyPA/Go
+ * publish for — the built-in VULN_DB alone only knows ~20 advisories. Online
+ * results are merged in and deduplicated against the built-in matches, so a
+ * network failure degrades to exactly the offline behaviour. Never throws.
  */
-export async function scanDependenciesAsync(repoPath) {
+export async function scanDependenciesAsync(repoPath, { online = true, dataDir = '', log = () => {} } = {}) {
   try {
     const { deps, manifests } = await parseManifestsAsync(repoPath)
-    const vulns = matchVulnerabilities(deps)
-    return { vulns, manifests, depCount: deps.length }
+    const offline = matchVulnerabilities(deps)
+    if (!online || deps.length === 0) {
+      return { vulns: offline, manifests, depCount: deps.length, online: false }
+    }
+    let onlineVulns = []
+    let osvStats = null
+    try {
+      const { queryOsv, flattenOsvVulns } = await import('./osv.js')
+      const queried = await queryOsv(deps, { dataDir, log })
+      osvStats = queried.stats
+      onlineVulns = flattenOsvVulns(queried.vulns)
+    } catch (error) {
+      log(`OSV 在线漏洞库不可用，仅使用内置库：${String(error?.message ?? error)}`)
+    }
+    // Merge: the built-in DB is the floor (it also carries CWE/severity we
+    // curated), OSV adds everything else. Deduplicate on manifest+package+
+    // version+advisory so one advisory is never reported twice — the built-in
+    // DB keys an advisory by its bare CVE while OSV renders it as
+    // "CVE-… / GHSA-…", so compare on the primary id only.
+    const primaryId = value => String(value ?? '').split('/')[0].trim().toUpperCase()
+    const dedupeKey = vuln => `${vuln.file_path}|${vuln.package}@${vuln.version}|${primaryId(vuln.cve)}`
+    const seen = new Set(offline.map(dedupeKey))
+    const merged = [...offline]
+    for (const vuln of onlineVulns) {
+      const key = dedupeKey(vuln)
+      if (seen.has(key)) continue
+      seen.add(key)
+      merged.push(vuln)
+    }
+    const order = { critical: 0, high: 1, medium: 2, low: 3, info: 4 }
+    merged.sort((a, b) => (order[a.severity] ?? 9) - (order[b.severity] ?? 9) || a.package.localeCompare(b.package))
+    return {
+      vulns: merged,
+      manifests,
+      depCount: deps.length,
+      online: Boolean(osvStats?.online),
+      osvStats,
+    }
   } catch {
-    return { vulns: [], manifests: [], depCount: 0 }
+    return { vulns: [], manifests: [], depCount: 0, online: false }
   }
 }
 
@@ -542,23 +602,34 @@ export async function scanDependenciesAsync(repoPath) {
  * input, which decides severity in context.
  */
 export function formatScaSection(scan) {
-  const vulns = scan?.vulns ?? []
-  if (!vulns.length) return ''
+  const all = scan?.vulns ?? []
+  if (!all.length) return ''
+  // An online lookup can return dozens of advisories for one transitive
+  // dependency tree. Cap the table so it cannot crowd out the source-code
+  // prompts, but state the true total so nothing looks hidden.
+  const MAX_ROWS = 40
+  const vulns = all.slice(0, MAX_ROWS)
+  const source = scan?.online
+    ? '内置漏洞库 + OSV 在线漏洞库（GHSA / PyPA / Go / OSS-Fuzz 汇总）'
+    : '内置漏洞库'
   const lines = [
     '# 第三方依赖已知漏洞（SCA 自动匹配）',
     '',
-    `以下是插件解析依赖清单（${(scan.manifests ?? []).join('、')}）后，对照内置漏洞库自动匹配到的已知漏洞。`,
+    `以下是插件解析依赖清单（${(scan.manifests ?? []).join('、')}，共 ${scan.depCount ?? 0} 个组件）后，对照${source}匹配到的已知漏洞。`,
     '这些是**确定性版本匹配**（不是猜测）：只要组件版本命中，就应当作为漏洞上报。',
     '请对每一条：① 用 `code_audit_submit_finding` 直接上报（category 填「依赖漏洞」，cwe_id 填给出的 CWE，confidence 填 high）；',
     '② 进一步查看该依赖相关 API 是否真的在代码中被使用、入参是否可被外部控制——如可被利用，在 evidence 中补充实际调用点，severity 可据此上调。',
     '',
-    '| # | 组件 | 版本 | CVE | 严重度 | CWE | 修复版本提示 |',
+    '| # | 组件 | 版本 | 漏洞编号 | 严重度 | CWE | 修复版本提示 |',
     '| --- | --- | --- | --- | --- | --- | --- |',
   ]
   vulns.forEach((v, index) => {
     const fix = String(v.recommendation || '').replaceAll('|', '\\|')
     lines.push(`| ${index + 1} | ${v.package} | ${v.version} | ${v.cve} | ${v.severity} | ${v.cwe} | ${fix} |`)
   })
+  if (all.length > MAX_ROWS) {
+    lines.push('', `（表格只列出严重度最高的 ${MAX_ROWS} 条，本次共匹配 ${all.length} 条；完整清单见运行报告的依赖漏洞部分。）`)
+  }
   lines.push('', '（依赖漏洞与源码漏洞一起计入报告；如果核对后确认该漏洞在当前代码中不可达，可在 description 中说明上下文风险较低，但仍需上报。）')
   return lines.join('\n')
 }

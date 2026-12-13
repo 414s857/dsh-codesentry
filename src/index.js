@@ -135,7 +135,7 @@ export function apply(ctx, config = {}) {
     return null
   }
 
-  const runner = new AuditRunner({ ctx, store, dataDir, config, resolveDefaultModel })
+  const runner = new AuditRunner({ ctx, store, dataDir, config, resolveDefaultModel, log })
   const scheduler = new AuditScheduler({
     store,
     runner,

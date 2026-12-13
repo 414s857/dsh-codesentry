@@ -9,6 +9,7 @@ import { formatSignalsSection, scanRepositorySignals, scanRepositorySignalsAsync
 import { formatScaSection, scanDependencies, scanDependenciesAsync } from './sca.js'
 import { collectHistory, formatHistorySection, formatScopeSection } from './history.js'
 import { listChangedByMtime, listChangedFiles, readHeadCommit, restrictPlanToFiles } from './gitdiff.js'
+import { analyseReachability, formatAttackSurfaceSection } from './reach.js'
 import { formatEvidenceProblems, normaliseRelativePath, verifyFindingEvidence } from './verify.js'
 import { REVIEW_STATUSES, clip, nowIso } from './util.js'
 
@@ -335,11 +336,12 @@ function coverageNote(coverage) {
 
 /** Drives audit runs by creating isolated DSH agent sessions. */
 export class AuditRunner {
-  constructor({ ctx, store, dataDir, config = {}, resolveDefaultModel }) {
+  constructor({ ctx, store, dataDir, config = {}, resolveDefaultModel, log = () => {} }) {
     this.ctx = ctx
     this.store = store
     this.dataDir = dataDir
     this.config = config
+    this.log = typeof log === 'function' ? log : () => {}
     this.resolveDefaultModel = typeof resolveDefaultModel === 'function' ? resolveDefaultModel : () => null
     this.trajectoryDir = join(dataDir, 'trajectories')
     this.reportsDir = join(dataDir, 'reports')
@@ -1138,7 +1140,17 @@ export class AuditRunner {
     // known-vulnerable components as pre-confirmed findings. Runs once at start
     // (manifests are typically root-level, so recording once avoids per-shard
     // duplication). Degrades to no-op on any parse error — never blocks a run.
-    const scaScan = auditMode === 'prompts' ? await scanDependenciesAsync(task.repo_path) : { vulns: [], manifests: [], depCount: 0 }
+    // The built-in advisory DB is offline and only ~20 entries, so by default
+    // the parsed dependency list is also checked against OSV (the setting
+    // `scaOnlineLookup` turns the network lookup off for air-gapped hosts).
+    const scaOnline = this.store.getSetting('scaOnlineLookup', this.config?.scaOnlineLookup ?? true) !== false
+    const scaScan = auditMode === 'prompts'
+      ? await scanDependenciesAsync(task.repo_path, {
+        online: scaOnline,
+        dataDir: this.dataDir,
+        log: message => this.log?.(message),
+      })
+      : { vulns: [], manifests: [], depCount: 0 }
     if (scaScan.vulns.length) {
       try {
         this.recordDependencyFindings(run.id, taskId, scaScan.vulns)
@@ -1234,6 +1246,7 @@ export class AuditRunner {
         // cost the prompt its lead section, never the audit itself.
         let repoSignals = null
         let repoSummary = null
+        let attackSurface = null
         if (auditMode !== 'skill') {
           try {
             // Single-session audit covers the whole repository, so the static
@@ -1245,7 +1258,16 @@ export class AuditRunner {
             const fileList = planned
               ? [...new Set((planned.shards ?? []).flatMap(shard => shard.files ?? []))]
               : []
-            repoSignals = (await scanRepositorySignalsAsync(task.repo_path, fileList)).signals
+            // Reachability (problem #5): build the entry-point map and a
+            // name-based call graph over the same file list, so every signal
+            // can be bucketed by whether an HTTP route can actually reach it.
+            // A parse failure here only costs the labels, never the audit.
+            try {
+              attackSurface = analyseReachability(task.repo_path, fileList)
+            } catch {
+              attackSurface = null
+            }
+            repoSignals = (await scanRepositorySignalsAsync(task.repo_path, fileList, { analysis: attackSurface })).signals
             // Structure summary (problem #A): file count, module sizes, entry
             // files, tech stack — so the agent starts with an attack-surface
             // map instead of blind glob exploration. Incremental runs still get
@@ -1267,7 +1289,7 @@ export class AuditRunner {
             type: 'text',
             text: auditMode === 'skill'
               ? buildSkillAuditPrompt(task, skill, skillMirror)
-              : buildAuditPrompt(task, selectedPrompts, repoSignals, scaScan, repoSummary, { history, scope }),
+              : buildAuditPrompt(task, selectedPrompts, repoSignals, scaScan, repoSummary, { history, scope, attackSurface }),
           }],
           source: { kind: 'user' },
         })
@@ -1466,10 +1488,19 @@ export class AuditRunner {
     // prompt opens with concrete suspicious locations. A scan failure must
     // never block the audit — degrade to no signals.
     let shardSignals = null
+    let shardSurface = null
     try {
-      shardSignals = (await scanRepositorySignalsAsync(task.repo_path, record.files ?? [])).signals
+      // Reachability is built over the whole repository, not just the shard: an
+      // entry point in another module is exactly what makes a sink in this
+      // shard reachable, and the call graph crosses module boundaries.
+      const graphFiles = sessionEnv?.auditedFiles?.length
+        ? sessionEnv.auditedFiles
+        : [...new Set((plan?.shards ?? []).flatMap(item => item.files ?? []))]
+      shardSurface = analyseReachability(task.repo_path, graphFiles.length ? graphFiles : (record.files ?? []))
+      shardSignals = (await scanRepositorySignalsAsync(task.repo_path, record.files ?? [], { analysis: shardSurface })).signals
     } catch {
       shardSignals = null
+      shardSurface = null
     }
     // SCA leads belong only to the shard that actually holds a dependency
     // manifest (usually the root shard); injecting them elsewhere just repeats
@@ -1480,7 +1511,7 @@ export class AuditRunner {
     const message = createUserMessage({
       content: [{
         type: 'text',
-        text: buildShardAuditPrompt(task, record, workspace, prompts, shardSignals, shardSca),
+        text: buildShardAuditPrompt(task, record, workspace, prompts, shardSignals, shardSca, { attackSurface: shardSurface }),
       }],
       source: { kind: 'user' },
     })
@@ -2726,8 +2757,14 @@ export class AuditRunner {
     if (!Array.isArray(vulns) || vulns.length === 0) return 0
     let recorded = 0
     for (const vuln of vulns) {
+      // Fingerprint on the advisory's stable identifier. OSV entries carry the
+      // immutable `osv_id` (GHSA-…/PYSEC-…) because an advisory can gain a CVE
+      // alias later; hashing the display label would then create a duplicate
+      // finding for an advisory we already reported. The built-in DB entries
+      // have no osv_id and keep using their bare CVE.
+      const advisoryKey = String(vuln.osv_id || vuln.cve || '').split('/')[0].trim().toUpperCase()
       const fingerprint = createHash('sha256')
-        .update(`dep|${vuln.file_path}|${vuln.cve}|${vuln.package}`)
+        .update(`dep|${vuln.file_path}|${advisoryKey}|${vuln.package}`)
         .digest('hex')
         .slice(0, 24)
       try {
@@ -3524,6 +3561,10 @@ export function buildAuditPrompt(task, prompts, signals = null, scaScan = null, 
   // should do, so they sit right after the task facts and before the rules.
   const historySection = formatHistorySection(extras.history)
   const scopeSection = formatScopeSection(extras.scope)
+  // The attack-surface map (problem #5) sits next to the structure overview: it
+  // answers "where does external input enter" before the agent starts reading,
+  // and it explains how the reach column on the signal table was derived.
+  const surfaceSection = formatAttackSurfaceSection(extras.attackSurface)
   // A concrete split scaffold beats the generic "you may split" paragraph: it
   // is rendered from the module list the agent already has, so fanning out is
   // one copy-paste instead of an improvised plan.
@@ -3535,7 +3576,7 @@ export function buildAuditPrompt(task, prompts, signals = null, scaScan = null, 
 - 任务名称：${task.name}
 - 审计目录：${task.repo_path}
 - 任务说明：${task.description || '（无）'}
-${repoSection ? `\n${repoSection}\n` : ''}${scopeSection ? `\n${scopeSection}\n` : ''}${historySection ? `\n${historySection}\n` : ''}${scaSection ? `\n${scaSection}\n` : ''}
+${repoSection ? `\n${repoSection}\n` : ''}${scopeSection ? `\n${scopeSection}\n` : ''}${surfaceSection ? `\n${surfaceSection}\n` : ''}${historySection ? `\n${historySection}\n` : ''}${scaSection ? `\n${scaSection}\n` : ''}
 ${signalSection ? `\n${signalSection}\n` : ''}
 # 审计范围约束
 - 只审计下面列出的漏洞类型。未列出的漏洞类型一律不审计、不报告。
@@ -3603,7 +3644,7 @@ async function planShardsSafeAsync(repoPath) {
 }
 
 /** Compose the audit instruction for one slice of a sharded audit. */
-export function buildShardAuditPrompt(task, shard, workspace, prompts, signals = null, scaScan = null) {
+export function buildShardAuditPrompt(task, shard, workspace, prompts, signals = null, scaScan = null, extras = {}) {
   const sections = prompts.map((prompt, index) => {
     const label = `${index + 1}. ${prompt.name}（分类：${prompt.category || '未分类'}，默认级别：${prompt.default_severity}）`
     return `### ${label}\n${prompt.content.trim()}`
@@ -3620,6 +3661,9 @@ export function buildShardAuditPrompt(task, shard, workspace, prompts, signals =
     : '- （未识别到入口文件）'
   const signalSection = signals?.length ? formatSignalsSection(signals) : ''
   const scaSection = formatScaSection(scaScan)
+  // Same reachability map as the single-session prompt, but scoped to this
+  // slice: the agent only needs the entry points its own files sit behind.
+  const surfaceSection = formatAttackSurfaceSection(extras.attackSurface)
 
   // 提示：为了让多个切片会话之间能命中 DSH 的 prompt 前缀缓存，把“所有切片
   // 完全相同”的部分（角色、通用规矩、上报方式、漏洞清单）放在最前面，把
@@ -3685,7 +3729,7 @@ ${siblings}
 
 # 本切片入口文件（建议优先从这里开始）
 ${entries}
-${signalSection ? `\n${signalSection}\n` : ''}
+${surfaceSection ? `\n${surfaceSection}\n` : ''}${signalSection ? `\n${signalSection}\n` : ''}
 # 本切片文件清单（必须逐个审计）
 以下是本切片需要审计的全部文件，使用相对审计目录的路径。请逐个打开阅读，不要只抽样。
 ${fileList}

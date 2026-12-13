@@ -205,6 +205,7 @@ export function buildState(store, { dataDir, maxConcurrentRuns } = {}) {
       maxTokensPerRun: 3_000_000,
       defaultProvider: '',
       defaultModel: '',
+      scaOnlineLookup: true,
     }),
     severities: SEVERITIES,
     promptPresets: presetSummaries(prompts),

@@ -951,6 +951,7 @@ function renderSettings() {
           <div class="field"><label>默认模型服务商（可选）</label><input name="defaultProvider" placeholder="例如 deepseek" value="${esc(settings.defaultProvider ?? '')}"><div class="hint">留空使用 DSH 默认模型。</div></div>
           <div class="field"><label>默认模型（可选）</label><input name="defaultModel" placeholder="例如 deepseek-chat" value="${esc(settings.defaultModel ?? '')}"></div>
           <div class="field full"><label class="checkbox-line" style="font-weight:normal"><input type="checkbox" name="findingReviewEnabled" ${settings.findingReviewEnabled === false ? '' : 'checked'}> 审计完成后自动进行独立二次复核（确认的问题才进主报告）</label><div class="hint">关闭后审计结果直接出报告，不做二次复核；默认开启。</div></div>
+          <div class="field full"><label class="checkbox-line" style="font-weight:normal"><input type="checkbox" name="scaOnlineLookup" ${settings.scaOnlineLookup === false ? '' : 'checked'}> 依赖漏洞联网查询（OSV 在线漏洞库）</label><div class="hint">开启后每次审计会用依赖清单查询 OSV（GHSA / PyPA / Go / OSS-Fuzz 汇总），覆盖内置库之外的绝大部分已知漏洞；结果缓存 24 小时，网络不可用时自动退回内置库，不影响审计。内网/离线环境可关闭。</div></div>
           <div class="field full"><label class="checkbox-line" style="font-weight:normal"><input type="checkbox" name="enforceReadOnlyTools" ${settings.enforceReadOnlyTools === false ? '' : 'checked'}> 在工具层强制只读（禁用写入 / 命令执行类工具）</label><div class="hint">开启后审计会话在工具注册层屏蔽 write/edit/bash/pwsh 等会修改仓库或执行代码的工具，而不只是靠提示词约束；默认开启。</div></div>
           <div class="full"><button class="btn primary" type="submit">保存设置</button></div>
         </form>
@@ -1030,6 +1031,7 @@ function bindPanelExtras() {
             defaultModel: String(data.get('defaultModel') ?? ''),
             findingReviewEnabled: data.get('findingReviewEnabled') === 'on',
             enforceReadOnlyTools: data.get('enforceReadOnlyTools') === 'on',
+            scaOnlineLookup: data.get('scaOnlineLookup') === 'on',
           },
         })
         toast('设置已保存')
